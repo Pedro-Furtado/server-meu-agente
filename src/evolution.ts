@@ -1,0 +1,163 @@
+// src/evolution.ts — Evolution GO API helpers
+import { env } from "./env.js"
+
+const headers = () => ({
+  "Content-Type": "application/json",
+  apikey: env.EVOLUTION_API_KEY,
+})
+
+// -- Send text message --------------------------------------------------------
+
+export async function sendText(
+  instanceName: string,
+  number: string,
+  text: string
+): Promise<boolean> {
+  const res = await fetch(`${env.EVOLUTION_API_URL}/send/text`, {
+    method: "POST",
+    headers: headers(),
+    body: JSON.stringify({ number, text }),
+  })
+  if (!res.ok) console.error("[evolution] sendText error:", await res.text())
+  return res.ok
+}
+
+// -- Send presence (composing/paused) -----------------------------------------
+
+export async function sendPresence(
+  instanceName: string,
+  number: string,
+  state: "composing" | "paused" = "composing"
+): Promise<void> {
+  try {
+    await fetch(`${env.EVOLUTION_API_URL}/message/presence`, {
+      method: "POST",
+      headers: headers(),
+      body: JSON.stringify({ number, state, delay: 1200 }),
+    })
+  } catch { /* non-fatal */ }
+}
+
+// -- Send media (image/audio) -------------------------------------------------
+
+export async function sendMedia(
+  instanceName: string,
+  number: string,
+  mediatype: "image" | "audio" | "video" | "document",
+  media: string, // URL or base64
+  caption?: string
+): Promise<boolean> {
+  const body: Record<string, unknown> = { number, mediatype, media }
+  if (caption) body.caption = caption
+
+  const res = await fetch(`${env.EVOLUTION_API_URL}/send/media`, {
+    method: "POST",
+    headers: headers(),
+    body: JSON.stringify(body),
+  })
+  if (!res.ok) console.error("[evolution] sendMedia error:", await res.text())
+  return res.ok
+}
+
+// -- Send location ------------------------------------------------------------
+
+export async function sendLocation(
+  instanceName: string,
+  number: string,
+  latitude: number,
+  longitude: number,
+  name?: string,
+  address?: string
+): Promise<boolean> {
+  const res = await fetch(`${env.EVOLUTION_API_URL}/send/location`, {
+    method: "POST",
+    headers: headers(),
+    body: JSON.stringify({ number, latitude, longitude, name: name ?? "", address: address ?? "" }),
+  })
+  if (!res.ok) console.error("[evolution] sendLocation error:", await res.text())
+  return res.ok
+}
+
+// -- Parse incoming webhook payload (Evolution GO format) ---------------------
+
+export interface ParsedMessage {
+  event: string
+  instanceName: string
+  remoteJid: string
+  pushName: string
+  messageId: string
+  isFromMe: boolean
+  isGroup: boolean
+  timestamp: number
+  text: string
+  audioBase64: string | null
+  audioMimetype: string | null
+  imageBase64: string | null
+  imageCaption: string | null
+}
+
+export function parseGoPayload(body: unknown): ParsedMessage | null {
+  const payload = body as Record<string, unknown>
+  if (!payload) return null
+
+  const event = payload.event as string
+  if (event !== "Message") return null
+
+  const instance = payload.instance as string
+  const data = payload.data as Record<string, unknown>
+  if (!data) return null
+
+  const info = data.Info as Record<string, unknown>
+  if (!info) return null
+
+  const isFromMe = !!(info.IsFromMe ?? info.isFromMe)
+  const isGroup = !!(info.IsGroup ?? info.isGroup)
+  if (isFromMe || isGroup) return null
+
+  const remoteJid = (info.Chat ?? info.chat ?? "") as string
+  if (!remoteJid) return null
+
+  const msg = data.Message as Record<string, unknown> ?? {}
+
+  // Text — check both cases (GO can vary)
+  const text = (
+    (msg.conversation ?? msg.Conversation) as string ??
+    (msg.extendedTextMessage as Record<string, unknown>)?.text ??
+    (msg.ExtendedTextMessage as Record<string, unknown>)?.Text ??
+    ""
+  ) as string
+
+  // Audio — base64 inline in GO
+  const audioMsg = (msg.audioMessage ?? msg.AudioMessage ?? msg.pttMessage ?? msg.PttMessage) as Record<string, unknown> | null
+  const audioBase64 = audioMsg ? ((data.base64 ?? audioMsg.base64 ?? null) as string | null) : null
+  const audioMimetype = audioMsg ? ((audioMsg.mimetype ?? audioMsg.Mimetype ?? "audio/ogg") as string) : null
+
+  // Image — base64 inline in GO
+  const imageMsg = (msg.imageMessage ?? msg.ImageMessage) as Record<string, unknown> | null
+  const imageBase64 = imageMsg ? ((data.base64 ?? imageMsg.base64 ?? null) as string | null) : null
+  const imageCaption = imageMsg ? ((imageMsg.caption ?? imageMsg.Caption ?? null) as string | null) : null
+
+  const hasContent = text.trim() || audioBase64 || imageBase64
+  if (!hasContent) return null
+
+  // Ignore old messages (>90s)
+  const timestamp = (info.Timestamp ?? info.timestamp ?? 0) as number
+  const now = Math.floor(Date.now() / 1000)
+  if (timestamp > 0 && now - timestamp > 90) return null
+
+  return {
+    event,
+    instanceName: instance,
+    remoteJid,
+    pushName: (info.PushName ?? info.pushName ?? "") as string,
+    messageId: (info.ID ?? info.id ?? "") as string,
+    isFromMe,
+    isGroup,
+    timestamp,
+    text: text.trim(),
+    audioBase64,
+    audioMimetype,
+    imageBase64,
+    imageCaption,
+  }
+}
