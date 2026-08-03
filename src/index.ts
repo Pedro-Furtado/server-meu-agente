@@ -99,8 +99,20 @@ app.post("/process", (req, res) => {
   })
 })
 
-// -- Start --------------------------------------------------------------------
+// -- Start (run migrations then listen) ---------------------------------------
 
-app.listen(env.PORT, () => {
-  console.log(`[server] running on port ${env.PORT} (userId: ${env.USER_ID})`)
-})
+import { runMigrations } from "./migrate.js"
+
+runMigrations(env.DATABASE_URL)
+  .then(() => {
+    app.listen(env.PORT, () => {
+      console.log(`[server] running on port ${env.PORT} (userId: ${env.USER_ID})`)
+    })
+  })
+  .catch((e) => {
+    console.error("[server] migration failed:", e)
+    // Start anyway — migrations might succeed on next restart
+    app.listen(env.PORT, () => {
+      console.log(`[server] running on port ${env.PORT} (migrations failed, server started anyway)`)
+    })
+  })
