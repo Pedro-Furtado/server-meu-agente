@@ -61,11 +61,19 @@ app.get("/health", (_req, res) => {
 
 // -- Webhook endpoint (receives events from Evolution GO) ---------------------
 
-app.post("/webhook", (req, res) => {
+// Supports: POST /webhook and POST /webhook/:instanceName
+app.post("/webhook/:instanceName?", (req, res) => {
   // Respond immediately — never block Evolution
   res.json({ received: true })
 
-  const msg = parseGoPayload(req.body)
+  // Debug: log raw payload to identify field names
+  const raw = req.body
+  if (raw && typeof raw === "object") {
+    console.log("[webhook] keys:", Object.keys(raw), "instance:", raw.instance ?? raw.Instance ?? req.params.instanceName ?? "NOT_FOUND")
+  }
+
+  // Pass instanceName from URL path as fallback
+  const msg = parseGoPayload(req.body, req.params.instanceName)
   if (!msg) return
 
   // Audio and image go straight to processing (no debounce for media)

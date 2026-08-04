@@ -96,14 +96,14 @@ export interface ParsedMessage {
   imageCaption: string | null
 }
 
-export function parseGoPayload(body: unknown): ParsedMessage | null {
+export function parseGoPayload(body: unknown, fallbackInstance?: string): ParsedMessage | null {
   const payload = body as Record<string, unknown>
   if (!payload) return null
 
-  const event = payload.event as string
+  const event = (payload.event ?? payload.Event ?? "") as string
   if (event !== "Message") return null
 
-  const instance = payload.instance as string
+  const instance = (payload.instance ?? payload.Instance ?? payload.instanceName ?? payload.InstanceName ?? fallbackInstance ?? "") as string
   const data = payload.data as Record<string, unknown>
   if (!data) return null
 
