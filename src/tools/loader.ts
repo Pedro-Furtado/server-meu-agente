@@ -51,6 +51,7 @@ function wrapWithContext(
 
       logToolExecution({
         agentId,
+        remoteJid:  ctx.remote_jid,
         toolName:   nome,
         parameters: params,
         result:     resultado,

@@ -143,6 +143,30 @@ const MIGRATIONS = [
     updated_at TIMESTAMPTZ DEFAULT now(),
     UNIQUE(instance_id, phone)
   )`,
+  `CREATE TABLE IF NOT EXISTS agent_capabilities (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    agent_id UUID NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    capability_id TEXT NOT NULL,
+    enabled BOOLEAN DEFAULT true,
+    created_at TIMESTAMPTZ DEFAULT now(),
+    UNIQUE(agent_id, capability_id)
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS tool_executions (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    agent_id UUID NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    remote_jid TEXT,
+    tool_name TEXT NOT NULL,
+    parameters JSONB,
+    result JSONB,
+    duration_ms INTEGER,
+    error TEXT,
+    created_at TIMESTAMPTZ DEFAULT now()
+  )`,
+
+  `CREATE INDEX IF NOT EXISTS idx_agent_capabilities_agent ON agent_capabilities(agent_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_tool_executions_agent ON tool_executions(agent_id, created_at DESC)`,
+
   `CREATE TABLE IF NOT EXISTS conversation_messages (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     instance_id UUID NOT NULL REFERENCES instances(id) ON DELETE CASCADE,

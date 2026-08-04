@@ -1,5 +1,6 @@
-// src/platform.ts — Calls to the platform API (capabilities, config, tool-log)
+// src/platform.ts — Platform config + local DB for capabilities and tool-log
 import { env } from "./env.js"
+import { query, execute } from "./db.js"
 
 const platformFetch = (path: string, opts?: RequestInit) =>
   fetch(`${env.PLATFORM_URL}${path}`, {
@@ -11,14 +12,15 @@ const platformFetch = (path: string, opts?: RequestInit) =>
     },
   })
 
-// -- Capabilities -------------------------------------------------------------
+// -- Capabilities (read from local Postgres) ----------------------------------
 
 export async function fetchCapabilities(agentId: string): Promise<string[]> {
   try {
-    const res = await platformFetch(`/api/agent/capabilities?agent_id=${agentId}&user_id=${env.USER_ID}`)
-    if (!res.ok) return []
-    const data = await res.json()
-    return (data.capabilities ?? []) as string[]
+    const rows = await query<{ capability_id: string }>(
+      "SELECT capability_id FROM agent_capabilities WHERE agent_id = $1 AND enabled = true",
+      [agentId]
+    )
+    return rows.map((r) => r.capability_id)
   } catch {
     return []
   }
@@ -48,19 +50,28 @@ export function invalidatePlatformConfig(): void {
   configCache = null
 }
 
-// -- Tool execution log -------------------------------------------------------
+// -- Tool execution log (write to local Postgres) -----------------------------
 
-export async function logToolExecution(data: {
+export function logToolExecution(data: {
   agentId: string
+  remoteJid?: string
   toolName: string
   parameters: unknown
   result: unknown
   durationMs: number
-}): Promise<void> {
-  try {
-    await platformFetch("/api/agent/tool-log", {
-      method: "POST",
-      body: JSON.stringify({ userId: env.USER_ID, ...data }),
-    })
-  } catch { /* non-fatal */ }
+}): void {
+  execute(
+    `INSERT INTO tool_executions (agent_id, remote_jid, tool_name, parameters, result, duration_ms)
+     VALUES ($1, $2, $3, $4, $5, $6)`,
+    [
+      data.agentId,
+      data.remoteJid ?? null,
+      data.toolName,
+      data.parameters ? JSON.stringify(data.parameters) : null,
+      data.result ? JSON.stringify(data.result) : null,
+      data.durationMs,
+    ]
+  ).catch((e) => {
+    console.warn("[tool-log] insert failed:", e instanceof Error ? e.message : e)
+  })
 }
