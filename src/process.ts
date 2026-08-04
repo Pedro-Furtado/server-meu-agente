@@ -28,6 +28,7 @@ interface Agent {
   flow_id: string | null
   history_reset_at: string | null
   instance_token: string | null
+  auto_activate_contacts: boolean | null
 }
 
 // -- Main export --------------------------------------------------------------
@@ -44,6 +45,7 @@ export async function processMessage(msg: ParsedMessage): Promise<void> {
     `SELECT a.id, a.name, a.system_prompt, a.model, a.temperature,
             a.instance_id, a.auto_reply_all, a.identify_as_agent, a.agent_type, a.flow_id, a.history_reset_at,
             i.instance_token
+     , i.auto_activate_contacts
      FROM agents a
      JOIN instances i ON i.id = a.instance_id
      WHERE a.active = true AND i.evolution_instance_name = $1
@@ -59,8 +61,8 @@ export async function processMessage(msg: ParsedMessage): Promise<void> {
   console.log(`${TAG} agent: "${agent.name}" (id: ${agent.id})`)
 
   // 2. Upsert whatsapp_contacts + check permission
-  const autoReplyAll = agent.auto_reply_all ?? true
-  const contact = await upsertContact(agent.instance_id!, msg.remoteJid, phone, msg.pushName, autoReplyAll)
+  const autoActivate = agent.auto_activate_contacts ?? true
+  const contact = await upsertContact(agent.instance_id!, msg.remoteJid, phone, msg.pushName, autoActivate)
 
   if (contact.status === "ignored") {
     console.log(`${TAG} contact ignored: ${phone}`)
@@ -329,16 +331,18 @@ async function saveContactAndMessage(
   instanceId: string | null,
   phone: string
 ): Promise<void> {
+  let autoActivate = true
   if (!instanceId) {
-    const inst = await queryOne<{ id: string }>(
-      `SELECT id FROM instances WHERE evolution_instance_name = $1`,
+    const inst = await queryOne<{ id: string; auto_activate_contacts: boolean }>(
+      `SELECT id, auto_activate_contacts FROM instances WHERE evolution_instance_name = $1`,
       [msg.instanceName]
     )
     instanceId = inst?.id ?? null
+    autoActivate = inst?.auto_activate_contacts ?? true
   }
   if (!instanceId) return
 
-  await upsertContact(instanceId, msg.remoteJid, phone, msg.pushName, true)
+  await upsertContact(instanceId, msg.remoteJid, phone, msg.pushName, autoActivate)
 }
 
 // -- Helpers ------------------------------------------------------------------

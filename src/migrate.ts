@@ -12,8 +12,11 @@ const MIGRATIONS = [
     status TEXT DEFAULT 'disconnected',
     profile_name TEXT,
     owner_jid TEXT,
+    auto_activate_contacts BOOLEAN DEFAULT true,
     created_at TIMESTAMPTZ DEFAULT now()
   )`,
+
+  `ALTER TABLE instances ADD COLUMN IF NOT EXISTS auto_activate_contacts BOOLEAN DEFAULT true`,
 
   `CREATE TABLE IF NOT EXISTS agents (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -77,14 +80,24 @@ const MIGRATIONS = [
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     agent_id UUID NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
     remote_jid TEXT NOT NULL,
-    title TEXT,
-    date DATE NOT NULL,
-    time TIME NOT NULL,
+    customer_name TEXT,
+    scheduled_at TIMESTAMPTZ NOT NULL,
     duration_minutes INTEGER DEFAULT 60,
-    status TEXT DEFAULT 'confirmed',
+    status TEXT DEFAULT 'scheduled',
     notes TEXT,
     created_at TIMESTAMPTZ DEFAULT now()
   )`,
+
+  `DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='appointments' AND column_name='date') THEN
+      ALTER TABLE appointments ADD COLUMN IF NOT EXISTS scheduled_at TIMESTAMPTZ;
+      ALTER TABLE appointments ADD COLUMN IF NOT EXISTS customer_name TEXT;
+      UPDATE appointments SET scheduled_at = (date + time)::timestamptz WHERE scheduled_at IS NULL;
+      ALTER TABLE appointments DROP COLUMN IF EXISTS date;
+      ALTER TABLE appointments DROP COLUMN IF EXISTS time;
+      ALTER TABLE appointments DROP COLUMN IF EXISTS title;
+    END IF;
+  END $$`,
 
   `CREATE TABLE IF NOT EXISTS agent_faq (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
