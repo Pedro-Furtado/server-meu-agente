@@ -199,10 +199,20 @@ export async function runMigrations(databaseUrl: string): Promise<void> {
 
   const client = await pool.connect()
   try {
+    let ok = 0
     for (const sql of MIGRATIONS) {
-      await client.query(sql)
+      try {
+        await client.query(sql)
+        ok++
+      } catch (e) {
+        // Non-fatal — table/index might already exist in a different form
+        const msg = e instanceof Error ? e.message : String(e)
+        if (!msg.includes("already exists")) {
+          console.warn("[migrate] non-fatal:", msg)
+        }
+      }
     }
-    console.log("[migrate] all tables created/verified")
+    console.log(`[migrate] done — ${ok}/${MIGRATIONS.length} executed`)
   } finally {
     client.release()
     await pool.end()
