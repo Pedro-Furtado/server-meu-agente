@@ -232,7 +232,7 @@ function evalCondition(cond: FlowCondition, vars: Record<string, string>): boole
     case "contains":   return val.toLowerCase().includes((cond.value ?? "").toLowerCase())
     case "exists":     return val.length > 0
     case "not_exists": return val.length === 0
-    default:           return null
+    default:           return false
   }
 }
 

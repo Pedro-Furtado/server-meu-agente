@@ -188,10 +188,11 @@ export async function processMessage(msg: ParsedMessage): Promise<void> {
           console.log(`${TAG} flow executor handled message — skipping LLM`)
           // Save conversation context to Redis
           const ts = Date.now()
+          const msgs = Array.isArray(flowMessages) ? flowMessages : []
           const updated = [
             ...ctxMsgs,
             { role: "user" as const, content: finalText, ts },
-            ...flowMessages.map((text) => ({ role: "assistant" as const, content: text, ts })),
+            ...msgs.map((text) => ({ role: "assistant" as const, content: text, ts })),
           ]
           await saveContext(redis, redisKey, updated).catch((e) =>
             console.warn(`${TAG} Redis save failed (non-fatal):`, e)
