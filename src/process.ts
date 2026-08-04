@@ -62,9 +62,6 @@ export async function processMessage(msg: ParsedMessage): Promise<void> {
   const autoReplyAll = agent.auto_reply_all ?? true
   const contact = await upsertContact(agent.instance_id!, msg.remoteJid, phone, msg.pushName, autoReplyAll)
 
-  // Save incoming message
-  await saveMessage(agent.instance_id!, msg, false)
-
   if (contact.status === "ignored") {
     console.log(`${TAG} contact ignored: ${phone}`)
     return
@@ -267,15 +264,8 @@ export async function processMessage(msg: ParsedMessage): Promise<void> {
 
   if (sent) {
     console.log(`${TAG} message sent`)
-    await saveMessage(agent.instance_id!, {
-      ...msg,
-      text: reply,
-      messageId: "",
-      isFromMe: true,
-      timestamp: Math.floor(Date.now() / 1000),
-    }, true)
   } else {
-    console.error(`${TAG} message send failed — not saved`)
+    console.error(`${TAG} message send failed`)
   }
 
   // 11. Persist context in Redis
@@ -334,35 +324,6 @@ async function upsertContact(
   return rows[0] ?? { id: "", status }
 }
 
-// -- Message storage ----------------------------------------------------------
-
-async function saveMessage(
-  instanceId: string,
-  msg: ParsedMessage,
-  fromMe: boolean
-): Promise<void> {
-  try {
-    const content = msg.text || (msg.audioBase64 ? "[audio]" : msg.imageBase64 ? "[imagem]" : null)
-    const msgType = msg.audioBase64 ? "audio" : msg.imageBase64 ? "image" : "text"
-
-    let ts = Math.floor(Date.now() / 1000)
-    if (typeof msg.timestamp === "number" && msg.timestamp > 0) {
-      ts = msg.timestamp
-    } else if (msg.timestamp) {
-      const parsed = new Date(String(msg.timestamp)).getTime()
-      if (!isNaN(parsed)) ts = Math.floor(parsed / 1000)
-    }
-
-    await execute(
-      `INSERT INTO conversation_messages (instance_id, remote_jid, message_id, from_me, content, message_type, timestamp)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-      [instanceId, msg.remoteJid, msg.messageId || null, fromMe, content, msgType, ts]
-    )
-  } catch (e) {
-    console.warn("[messages] save non-fatal:", e instanceof Error ? e.message : e)
-  }
-}
-
 async function saveContactAndMessage(
   msg: ParsedMessage,
   instanceId: string | null,
@@ -378,7 +339,6 @@ async function saveContactAndMessage(
   if (!instanceId) return
 
   await upsertContact(instanceId, msg.remoteJid, phone, msg.pushName, true)
-  await saveMessage(instanceId, msg, false)
 }
 
 // -- Helpers ------------------------------------------------------------------
