@@ -164,6 +164,18 @@ const MIGRATIONS = [
     created_at TIMESTAMPTZ DEFAULT now()
   )`,
 
+  `CREATE TABLE IF NOT EXISTS agent_schedules (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    agent_id UUID NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    day_of_week INTEGER NOT NULL CHECK (day_of_week BETWEEN 0 AND 6),
+    start_time TIME NOT NULL DEFAULT '08:00',
+    end_time TIME NOT NULL DEFAULT '18:00',
+    slot_duration_minutes INTEGER NOT NULL DEFAULT 60,
+    active BOOLEAN DEFAULT true,
+    UNIQUE(agent_id, day_of_week)
+  )`,
+
+  `CREATE INDEX IF NOT EXISTS idx_agent_schedules_agent ON agent_schedules(agent_id)`,
   `CREATE INDEX IF NOT EXISTS idx_agent_capabilities_agent ON agent_capabilities(agent_id)`,
   `CREATE INDEX IF NOT EXISTS idx_tool_executions_agent ON tool_executions(agent_id, created_at DESC)`,
 
