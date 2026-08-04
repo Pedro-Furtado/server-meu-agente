@@ -240,10 +240,19 @@ async function saveMessage(
     const content = msg.text || (msg.audioBase64 ? "[audio]" : msg.imageBase64 ? "[imagem]" : null)
     const msgType = msg.audioBase64 ? "audio" : msg.imageBase64 ? "image" : "text"
 
+    // Convert timestamp: can be epoch number, ISO string, or missing
+    let ts = Math.floor(Date.now() / 1000)
+    if (typeof msg.timestamp === "number" && msg.timestamp > 0) {
+      ts = msg.timestamp
+    } else if (msg.timestamp) {
+      const parsed = new Date(String(msg.timestamp)).getTime()
+      if (!isNaN(parsed)) ts = Math.floor(parsed / 1000)
+    }
+
     await execute(
       `INSERT INTO conversation_messages (instance_id, remote_jid, message_id, from_me, content, message_type, timestamp)
        VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-      [instanceId, msg.remoteJid, msg.messageId || null, fromMe, content, msgType, msg.timestamp || Math.floor(Date.now() / 1000)]
+      [instanceId, msg.remoteJid, msg.messageId || null, fromMe, content, msgType, ts]
     )
   } catch (e) {
     console.warn("[messages] save non-fatal:", e instanceof Error ? e.message : e)

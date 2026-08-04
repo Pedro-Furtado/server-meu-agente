@@ -88,7 +88,7 @@ export interface ParsedMessage {
   messageId: string
   isFromMe: boolean
   isGroup: boolean
-  timestamp: number
+  timestamp: number | string
   text: string
   audioBase64: string | null
   audioMimetype: string | null
@@ -141,9 +141,20 @@ export function parseGoPayload(body: unknown, fallbackInstance?: string): Parsed
   if (!hasContent) return null
 
   // Ignore old messages (>90s)
-  const timestamp = (info.Timestamp ?? info.timestamp ?? 0) as number
-  const now = Math.floor(Date.now() / 1000)
-  if (timestamp > 0 && now - timestamp > 90) return null
+  const rawTs = info.Timestamp ?? info.timestamp ?? 0
+  let timestamp: number | string = 0
+  if (typeof rawTs === "number") {
+    timestamp = rawTs
+  } else if (typeof rawTs === "string") {
+    const parsed = new Date(rawTs).getTime()
+    timestamp = !isNaN(parsed) ? rawTs : 0
+  }
+
+  // Filter old messages (>90s) — only if we have a numeric epoch
+  if (typeof timestamp === "number" && timestamp > 0) {
+    const now = Math.floor(Date.now() / 1000)
+    if (now - timestamp > 90) return null
+  }
 
   return {
     event,
