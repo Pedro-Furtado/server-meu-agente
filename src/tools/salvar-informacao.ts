@@ -26,11 +26,11 @@ Nao salve informacoes triviais — apenas dados que serao uteis no futuro.`,
       const newData = { ...oldData, [chave]: valor }
 
       await db.query(
-        `INSERT INTO leads (agent_id, remote_jid, phone, data)
-         VALUES ($1, $2, $3, $4)
+        `INSERT INTO leads (agent_id, remote_jid, data)
+         VALUES ($1, $2, $3)
          ON CONFLICT (agent_id, remote_jid)
-         DO UPDATE SET data = $4`,
-        [agentContext.agent_id, agentContext.remote_jid, agentContext.telefone, JSON.stringify(newData)]
+         DO UPDATE SET data = $3, updated_at = now()`,
+        [agentContext.agent_id, agentContext.remote_jid, JSON.stringify(newData)]
       )
 
       return { sucesso: true, dados: { chave, salvo: true } }
