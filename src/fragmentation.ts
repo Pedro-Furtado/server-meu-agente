@@ -33,7 +33,8 @@ export function calcularDelayDigitacao(texto: string, velocidade: "rapida" | "no
 export async function sendWithFragmentation(
   instanceName: string,
   remoteJid: string,
-  texto: string
+  texto: string,
+  token?: string
 ): Promise<void> {
   const fragmentos = fragmentarTexto(texto)
 
@@ -41,11 +42,11 @@ export async function sendWithFragmentation(
     if (!frag.trim()) continue
 
     if (fragmentos.length > 1) {
-      await sendPresence(instanceName, remoteJid, "composing")
+      await sendPresence(instanceName, remoteJid, "composing", token)
       await sleep(calcularDelayDigitacao(frag, "normal"))
     }
 
-    await sendText(instanceName, remoteJid, frag)
+    await sendText(instanceName, remoteJid, frag, token)
 
     if (fragmentos.length > 1) await sleep(300)
   }

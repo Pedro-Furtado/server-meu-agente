@@ -32,10 +32,11 @@ export async function processMessage(msg: ParsedMessage): Promise<void> {
   const mediaType = msg.audioBase64 ? "audio" : msg.imageBase64 ? "imagem" : "texto"
   console.log(`${TAG} iniciando — instancia: ${msg.instanceName}, tipo: ${mediaType}`)
 
-  // 1. Find active agent linked to this instance
-  const agent = await queryOne<Agent>(
+  // 1. Find active agent + instance token
+  const agent = await queryOne<Agent & { instance_token: string | null }>(
     `SELECT a.id, a.name, a.system_prompt, a.model, a.temperature,
-            a.instance_id, a.auto_reply_all, a.agent_type, a.flow_id, a.history_reset_at
+            a.instance_id, a.auto_reply_all, a.agent_type, a.flow_id, a.history_reset_at,
+            i.instance_token
      FROM agents a
      JOIN instances i ON i.id = a.instance_id
      WHERE a.active = true AND i.evolution_instance_name = $1
@@ -158,7 +159,8 @@ export async function processMessage(msg: ParsedMessage): Promise<void> {
     return
   }
 
-  await sendWithFragmentation(msg.instanceName, msg.remoteJid, reply)
+  const instanceToken = agent.instance_token ?? undefined
+  await sendWithFragmentation(msg.instanceName, msg.remoteJid, reply, instanceToken)
   console.log(`${TAG} message sent`)
 
   // Save assistant message

@@ -1,21 +1,24 @@
 // src/evolution.ts — Evolution GO API helpers
 import { env } from "./env.js"
 
-const headers = () => ({
-  "Content-Type": "application/json",
-  apikey: env.EVOLUTION_API_KEY,
-})
+function makeHeaders(token?: string) {
+  return {
+    "Content-Type": "application/json",
+    apikey: token ?? env.EVOLUTION_API_KEY,
+  }
+}
 
 // -- Send text message --------------------------------------------------------
 
 export async function sendText(
   instanceName: string,
   number: string,
-  text: string
+  text: string,
+  token?: string
 ): Promise<boolean> {
   const res = await fetch(`${env.EVOLUTION_API_URL}/send/text`, {
     method: "POST",
-    headers: headers(),
+    headers: makeHeaders(token),
     body: JSON.stringify({ number, text }),
   })
   if (!res.ok) console.error("[evolution] sendText error:", await res.text())
@@ -27,12 +30,13 @@ export async function sendText(
 export async function sendPresence(
   instanceName: string,
   number: string,
-  state: "composing" | "paused" = "composing"
+  state: "composing" | "paused" = "composing",
+  token?: string
 ): Promise<void> {
   try {
     await fetch(`${env.EVOLUTION_API_URL}/message/presence`, {
       method: "POST",
-      headers: headers(),
+      headers: makeHeaders(token),
       body: JSON.stringify({ number, state, delay: 1200 }),
     })
   } catch { /* non-fatal */ }
@@ -44,15 +48,16 @@ export async function sendMedia(
   instanceName: string,
   number: string,
   mediatype: "image" | "audio" | "video" | "document",
-  media: string, // URL or base64
-  caption?: string
+  media: string,
+  caption?: string,
+  token?: string
 ): Promise<boolean> {
   const body: Record<string, unknown> = { number, mediatype, media }
   if (caption) body.caption = caption
 
   const res = await fetch(`${env.EVOLUTION_API_URL}/send/media`, {
     method: "POST",
-    headers: headers(),
+    headers: makeHeaders(token),
     body: JSON.stringify(body),
   })
   if (!res.ok) console.error("[evolution] sendMedia error:", await res.text())
@@ -67,11 +72,12 @@ export async function sendLocation(
   latitude: number,
   longitude: number,
   name?: string,
-  address?: string
+  address?: string,
+  token?: string
 ): Promise<boolean> {
   const res = await fetch(`${env.EVOLUTION_API_URL}/send/location`, {
     method: "POST",
-    headers: headers(),
+    headers: makeHeaders(token),
     body: JSON.stringify({ number, latitude, longitude, name: name ?? "", address: address ?? "" }),
   })
   if (!res.ok) console.error("[evolution] sendLocation error:", await res.text())
@@ -140,7 +146,7 @@ export function parseGoPayload(body: unknown, fallbackInstance?: string): Parsed
   const hasContent = text.trim() || audioBase64 || imageBase64
   if (!hasContent) return null
 
-  // Ignore old messages (>90s)
+  // Filter old messages (>90s) — only if we have a numeric epoch
   const rawTs = info.Timestamp ?? info.timestamp ?? 0
   let timestamp: number | string = 0
   if (typeof rawTs === "number") {
@@ -150,7 +156,6 @@ export function parseGoPayload(body: unknown, fallbackInstance?: string): Parsed
     timestamp = !isNaN(parsed) ? rawTs : 0
   }
 
-  // Filter old messages (>90s) — only if we have a numeric epoch
   if (typeof timestamp === "number" && timestamp > 0) {
     const now = Math.floor(Date.now() / 1000)
     if (now - timestamp > 90) return null
