@@ -22,11 +22,9 @@ Apos transferir, o agente NAO responde mais a este contato ate ser reativado man
     const { agentContext, db } = options as ToolExtras
     try {
       await db.query(
-        `INSERT INTO chat_controls (instance_id, remote_jid, is_active, contact_name)
-         VALUES ($1, $2, false, NULL)
-         ON CONFLICT (instance_id, remote_jid)
-         DO UPDATE SET is_active = false`,
-        [agentContext.instance_id, agentContext.remote_jid]
+        `UPDATE whatsapp_contacts SET status = 'ignored', updated_at = now()
+         WHERE instance_id = $1 AND phone = $2`,
+        [agentContext.instance_id, agentContext.telefone]
       )
 
       await fetch(`${agentContext.api_url}/send/text`, {

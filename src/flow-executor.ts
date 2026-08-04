@@ -897,14 +897,13 @@ export async function executeFlow(opts: ExecuteFlowOpts): Promise<boolean> {
 
         if (n.data.deactivateContact) {
           try {
+            const phone = remoteJid.split("@")[0]
             await db.query(
-              `INSERT INTO chat_controls (instance_id, remote_jid, is_active)
-               VALUES ($1, $2, $3)
-               ON CONFLICT (instance_id, remote_jid)
-               DO UPDATE SET is_active = $3`,
-              [opts.agentContext.instance_id, remoteJid, false]
+              `UPDATE whatsapp_contacts SET status = 'ignored', updated_at = now()
+               WHERE instance_id = $1 AND phone = $2`,
+              [opts.agentContext.instance_id, phone]
             )
-            console.log(`${TAG} contact deactivated`)
+            console.log(`${TAG} contact deactivated (ignored)`)
           } catch (e) {
             console.warn(`${TAG} failed to deactivate contact (non-fatal):`, e)
           }

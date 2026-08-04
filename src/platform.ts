@@ -15,7 +15,7 @@ const platformFetch = (path: string, opts?: RequestInit) =>
 
 export async function fetchCapabilities(agentId: string): Promise<string[]> {
   try {
-    const res = await platformFetch(`/api/agent/capabilities?agentId=${agentId}&userId=${env.USER_ID}`)
+    const res = await platformFetch(`/api/agent/capabilities?agent_id=${agentId}&user_id=${env.USER_ID}`)
     if (!res.ok) return []
     const data = await res.json()
     return (data.capabilities ?? []) as string[]
