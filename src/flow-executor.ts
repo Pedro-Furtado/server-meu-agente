@@ -585,7 +585,7 @@ export async function executeFlow(opts: ExecuteFlowOpts): Promise<string[] | nul
       }
     }
     const nxt = nextNode(graph, state.currentNodeId)
-    if (!nxt) { await clearState(redis, agentId, remoteJid); return true }
+    if (!nxt) { await clearState(redis, agentId, remoteJid); return sentMessages }
     state.currentNodeId = nxt
     state.waitingFor    = null
 
@@ -609,7 +609,7 @@ export async function executeFlow(opts: ExecuteFlowOpts): Promise<string[] | nul
           console.log(`${TAG} input_validado captured "${n.data.variable}" = "${captureValue.slice(0, 60)}"`)
         }
         const nxt = nextNode(graph, state.currentNodeId, "valido") ?? nextNode(graph, state.currentNodeId)
-        if (!nxt) { await clearState(redis, agentId, remoteJid); return true }
+        if (!nxt) { await clearState(redis, agentId, remoteJid); return sentMessages }
         state.currentNodeId       = nxt
         state.waitingFor          = null
         state.validationAttempts  = 0
@@ -621,7 +621,7 @@ export async function executeFlow(opts: ExecuteFlowOpts): Promise<string[] | nul
         if (attempts >= maxAttempts) {
           console.log(`${TAG} input_validado max attempts reached → max_attempts handle`)
           const nxt = nextNode(graph, state.currentNodeId, "max_attempts") ?? nextNode(graph, state.currentNodeId)
-          if (!nxt) { await clearState(redis, agentId, remoteJid); return true }
+          if (!nxt) { await clearState(redis, agentId, remoteJid); return sentMessages }
           state.currentNodeId       = nxt
           state.waitingFor          = null
           state.validationAttempts  = 0
@@ -671,7 +671,7 @@ export async function executeFlow(opts: ExecuteFlowOpts): Promise<string[] | nul
 
       console.log(`${TAG} menu matched option "${matched.label}" (${matched.id})`)
       const nxt = nextNode(graph, state.currentNodeId, matched.id)
-      if (!nxt) { await clearState(redis, agentId, remoteJid); return true }
+      if (!nxt) { await clearState(redis, agentId, remoteJid); return sentMessages }
       state.currentNodeId = nxt
       state.waitingFor    = null
     }
@@ -702,7 +702,7 @@ export async function executeFlow(opts: ExecuteFlowOpts): Promise<string[] | nul
 
       case "inicio": {
         const nxt = nextNode(graph, n.id)
-        if (!nxt) { await clearState(redis, agentId, remoteJid); return true }
+        if (!nxt) { await clearState(redis, agentId, remoteJid); return sentMessages }
         state.currentNodeId = nxt
         break
       }
@@ -720,7 +720,7 @@ export async function executeFlow(opts: ExecuteFlowOpts): Promise<string[] | nul
           await sendRaw(toSend)
         }
         const nxt = nextNode(graph, n.id)
-        if (!nxt) { await clearState(redis, agentId, remoteJid); return true }
+        if (!nxt) { await clearState(redis, agentId, remoteJid); return sentMessages }
         state.currentNodeId = nxt
         break
       }
@@ -781,7 +781,7 @@ export async function executeFlow(opts: ExecuteFlowOpts): Promise<string[] | nul
           console.log(`${TAG} definir_variavel "${n.data.variable}" = "${val}"`)
         }
         const nxt = nextNode(graph, n.id)
-        if (!nxt) { await clearState(redis, agentId, remoteJid); return true }
+        if (!nxt) { await clearState(redis, agentId, remoteJid); return sentMessages }
         state.currentNodeId = nxt
         break
       }
@@ -802,7 +802,7 @@ export async function executeFlow(opts: ExecuteFlowOpts): Promise<string[] | nul
           }
         }
         const nxt = nextNode(graph, n.id, handle) ?? nextNode(graph, n.id, "default") ?? nextNode(graph, n.id)
-        if (!nxt) { await clearState(redis, agentId, remoteJid); return true }
+        if (!nxt) { await clearState(redis, agentId, remoteJid); return sentMessages }
         state.currentNodeId = nxt
         break
       }
@@ -825,7 +825,7 @@ export async function executeFlow(opts: ExecuteFlowOpts): Promise<string[] | nul
           }
         }
         const nxt = nextNode(graph, n.id)
-        if (!nxt) { await clearState(redis, agentId, remoteJid); return true }
+        if (!nxt) { await clearState(redis, agentId, remoteJid); return sentMessages }
         state.currentNodeId = nxt
         break
       }
@@ -840,7 +840,7 @@ export async function executeFlow(opts: ExecuteFlowOpts): Promise<string[] | nul
         }
         const handle = result ? "true" : "false"
         const nxt    = nextNode(graph, n.id, handle) ?? nextNode(graph, n.id)
-        if (!nxt) { await clearState(redis, agentId, remoteJid); return true }
+        if (!nxt) { await clearState(redis, agentId, remoteJid); return sentMessages }
         state.currentNodeId = nxt
         break
       }
@@ -880,7 +880,7 @@ export async function executeFlow(opts: ExecuteFlowOpts): Promise<string[] | nul
         const nxt = acaoHandle
           ? (nextNode(graph, n.id, acaoHandle) ?? nextNode(graph, n.id))
           : nextNode(graph, n.id)
-        if (!nxt) { await clearState(redis, agentId, remoteJid); return true }
+        if (!nxt) { await clearState(redis, agentId, remoteJid); return sentMessages }
         state.currentNodeId = nxt
         break
       }
@@ -930,5 +930,5 @@ export async function executeFlow(opts: ExecuteFlowOpts): Promise<string[] | nul
   await saveState(redis, agentId, remoteJid, state)
   console.log(`${TAG} state saved (waiting: ${state.waitingFor}, node: ${state.currentNodeId})`)
 
-  return true
+  return sentMessages
 }
