@@ -8,6 +8,7 @@ const MIGRATIONS = [
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     name TEXT NOT NULL,
     evolution_instance_name TEXT UNIQUE,
+    instance_token TEXT,
     status TEXT DEFAULT 'disconnected',
     created_at TIMESTAMPTZ DEFAULT now()
   )`,
