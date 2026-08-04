@@ -171,9 +171,10 @@ const MIGRATIONS = [
     start_time TIME NOT NULL DEFAULT '08:00',
     end_time TIME NOT NULL DEFAULT '18:00',
     slot_duration_minutes INTEGER NOT NULL DEFAULT 60,
-    active BOOLEAN DEFAULT true,
-    UNIQUE(agent_id, day_of_week)
+    active BOOLEAN DEFAULT true
   )`,
+
+  `ALTER TABLE agent_schedules DROP CONSTRAINT IF EXISTS agent_schedules_agent_id_day_of_week_key`,
 
   `CREATE INDEX IF NOT EXISTS idx_agent_schedules_agent ON agent_schedules(agent_id)`,
   `CREATE INDEX IF NOT EXISTS idx_agent_capabilities_agent ON agent_capabilities(agent_id)`,

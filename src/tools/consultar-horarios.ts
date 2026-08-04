@@ -37,25 +37,27 @@ Retorna os horarios ja ocupados e os slots disponiveis baseado na agenda configu
       }
       const dayOfWeek = requestedDate.getUTCDay()
 
-      // 2. Load schedule config for this day
+      // 2. Load schedule blocks for this day
       const scheduleResult = await db.query(
         `SELECT start_time, end_time, slot_duration_minutes, active
          FROM agent_schedules
-         WHERE agent_id = $1 AND day_of_week = $2`,
+         WHERE agent_id = $1 AND day_of_week = $2
+         ORDER BY start_time`,
         [agentContext.agent_id, dayOfWeek]
       )
 
-      const scheduleRow = scheduleResult.rows[0]
+      const blocks = scheduleResult.rows
 
-      // No schedule configured or day inactive
-      if (!scheduleRow) {
+      // No schedule configured
+      if (!blocks.length) {
         return {
           sucesso: false,
           erro: "Agenda nao configurada para este agente. Configure os horarios de atendimento primeiro.",
         }
       }
 
-      if (!scheduleRow.active) {
+      // Day inactive
+      if (!blocks.some((b: any) => b.active)) {
         const dayNames = ["domingo", "segunda-feira", "terca-feira", "quarta-feira", "quinta-feira", "sexta-feira", "sabado"]
         return {
           sucesso: false,
@@ -63,18 +65,24 @@ Retorna os horarios ja ocupados e os slots disponiveis baseado na agenda configu
         }
       }
 
-      const startTime = typeof scheduleRow.start_time === "string" ? scheduleRow.start_time.slice(0, 5) : "08:00"
-      const endTime   = typeof scheduleRow.end_time === "string"   ? scheduleRow.end_time.slice(0, 5)   : "18:00"
-      const slotDuration = duracao_minutos ?? scheduleRow.slot_duration_minutes ?? 60
-
-      const startMin = timeToMinutes(startTime)
-      const endMin   = timeToMinutes(endTime)
-
-      // 3. Generate all possible slots
+      // 3. Generate slots from all active blocks
       const allSlots: string[] = []
-      for (let m = startMin; m + slotDuration <= endMin; m += slotDuration) {
-        allSlots.push(minutesToTime(m))
+      const activeBlocks = blocks.filter((b: any) => b.active)
+
+      for (const block of activeBlocks) {
+        const startTime = typeof block.start_time === "string" ? block.start_time.slice(0, 5) : "08:00"
+        const endTime   = typeof block.end_time === "string"   ? block.end_time.slice(0, 5)   : "18:00"
+        const slotDur   = duracao_minutos ?? block.slot_duration_minutes ?? 60
+
+        const startMin = timeToMinutes(startTime)
+        const endMin   = timeToMinutes(endTime)
+
+        for (let m = startMin; m + slotDur <= endMin; m += slotDur) {
+          allSlots.push(minutesToTime(m))
+        }
       }
+
+      const slotDuration = duracao_minutos ?? activeBlocks[0]?.slot_duration_minutes ?? 60
 
       // 4. Load existing appointments for the day
       const appointmentsResult = await db.query(
@@ -115,7 +123,7 @@ Retorna os horarios ja ocupados e os slots disponiveis baseado na agenda configu
         sucesso: true,
         dados: {
           data,
-          horario_atendimento: `${startTime} - ${endTime}`,
+          horario_atendimento: activeBlocks.map((b: any) => `${(b.start_time as string).slice(0,5)} - ${(b.end_time as string).slice(0,5)}`).join(", "),
           duracao_slot: slotDuration,
           horarios_disponiveis: disponiveis,
           horarios_ocupados: ocupados,
