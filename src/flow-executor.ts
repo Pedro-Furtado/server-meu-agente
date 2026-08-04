@@ -360,6 +360,69 @@ async function callLLM(system: string, userPrompt: string, ctx: LLMCtx): Promise
   }
 }
 
+// -- LLM param normalization for tool calls in flow mode ----------------------
+
+// Tools that need LLM to normalize params before execution
+const TOOLS_NEEDING_NORMALIZATION: Record<string, string> = {
+  consultarHorariosDisponiveis: "Converta o parametro 'data' para formato YYYY-MM-DD. Se o usuario escreveu por extenso (ex: 'amanha', 'segunda', '15/06'), converta para a data ISO correta.",
+  agendarCompromisso:           "Converta o parametro 'data' ou 'data_hora' para formato ISO 8601 com timezone -03:00 (ex: 2026-08-05T14:00:00-03:00). Se o usuario escreveu por extenso (ex: 'amanha as 14h'), converta. Mantenha os outros parametros iguais.",
+  gerarLinkPagamento:           "Converta o parametro 'valor' para numero decimal (ex: 'cinquenta reais' → '50.00', 'R$ 29,90' → '29.90'). Mantenha os outros parametros iguais.",
+  consultarCatalogo:            "Se houver texto em linguagem natural nos parametros, extraia filtros estruturados: 'busca' (palavras-chave do produto), 'categoria' (se mencionada), 'max_preco' (se mencionado limite de preco, como numero). Mantenha parametros ja estruturados iguais.",
+}
+
+async function normalizeToolParams(
+  toolName: string,
+  params: Record<string, string>,
+  ctx: LLMCtx
+): Promise<Record<string, string>> {
+  const instruction = TOOLS_NEEDING_NORMALIZATION[toolName]
+  if (!instruction || !ctx.apiKey) return params
+
+  // Skip if params look already normalized (YYYY-MM-DD date, numeric values, etc.)
+  const values = Object.values(params).join(" ")
+  if (!values.trim()) return params
+
+  const now = new Date()
+  const brNow = new Date(now.getTime() - 3 * 60 * 60 * 1000)
+  const today = brNow.toISOString().slice(0, 10)
+  const dayOfWeek = ["domingo", "segunda-feira", "terca-feira", "quarta-feira", "quinta-feira", "sexta-feira", "sabado"][brNow.getUTCDay()]
+
+  const prompt = `Hoje e ${today} (${dayOfWeek}). Horario atual: ${brNow.toISOString().slice(11, 16)} (Brasilia).
+
+Tool: ${toolName}
+Parametros recebidos: ${JSON.stringify(params)}
+
+${instruction}
+
+Responda APENAS com o JSON dos parametros corrigidos. Sem explicacao, sem markdown, sem crases. Apenas o JSON puro.`
+
+  try {
+    const result = await callLLM(
+      "Voce e um conversor de parametros. Converta valores em linguagem natural para formatos estruturados. Responda SOMENTE com JSON valido.",
+      prompt,
+      { ...ctx, temperature: 0 }
+    )
+
+    const cleaned = result.replace(/```json?\s*/g, "").replace(/```/g, "").trim()
+    const parsed = JSON.parse(cleaned)
+    if (typeof parsed === "object" && parsed !== null) {
+      // Merge: keep original keys, override with normalized values
+      const normalized = { ...params }
+      for (const [k, v] of Object.entries(parsed)) {
+        if (typeof v === "string" || typeof v === "number") {
+          normalized[k] = String(v)
+        }
+      }
+      console.log(`[flow-executor] params normalized for ${toolName}:`, JSON.stringify(params), "→", JSON.stringify(normalized))
+      return normalized
+    }
+  } catch (e) {
+    console.warn(`[flow-executor] param normalization failed for ${toolName} (using raw):`, e instanceof Error ? e.message : e)
+  }
+
+  return params
+}
+
 /**
  * Returns the text with a natural, human conversational tone.
  * Falls back to original text if LLM fails or no key.
@@ -850,10 +913,11 @@ export async function executeFlow(opts: ExecuteFlowOpts): Promise<string[] | nul
         if (n.data.tool && opts.tools[n.data.tool]) {
           try {
             const rawParams: Record<string, string> = n.data.toolParams ?? {}
-            const params: Record<string, string>    = {}
+            const interpolated: Record<string, string> = {}
             for (const [k, v] of Object.entries(rawParams)) {
-              params[k] = interpolate(v, state.variables)
+              interpolated[k] = interpolate(v, state.variables)
             }
+            const params = await normalizeToolParams(n.data.tool, interpolated, llmCtx)
             const result = await opts.tools[n.data.tool].execute(params)
             acaoIsError = result?.sucesso === false
             if (acaoIsError) {
