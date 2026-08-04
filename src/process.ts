@@ -1,12 +1,17 @@
-// src/process.ts — Main LLM agentic processing logic
+// src/process.ts — Main LLM agentic processing logic (full version with tools + flow executor)
 import { generateText } from "ai"
 import { createOpenAI } from "@ai-sdk/openai"
 import { env } from "./env.js"
-import { query, queryOne, execute } from "./db.js"
+import { query, queryOne, execute, pool } from "./db.js"
 import { getRedis, contextKey, loadContext, saveContext, type ConversationMessage } from "./redis.js"
 import { sendWithFragmentation } from "./fragmentation.js"
 import { getPlatformConfig } from "./platform.js"
+import { buildSystemPrompt } from "./prompts.js"
+import { loadToolsForAgent } from "./tools/loader.js"
+import { flowToScript, type FlowData } from "./flow.js"
+import { executeFlow } from "./flow-executor.js"
 import type { ParsedMessage } from "./evolution.js"
+import type { AgentContext } from "./tools/types.js"
 
 // -- Types --------------------------------------------------------------------
 
@@ -18,9 +23,11 @@ interface Agent {
   temperature: number | null
   instance_id: string | null
   auto_reply_all: boolean
+  identify_as_agent: boolean | null
   agent_type: string | null
   flow_id: string | null
   history_reset_at: string | null
+  instance_token: string | null
 }
 
 // -- Main export --------------------------------------------------------------
@@ -33,9 +40,9 @@ export async function processMessage(msg: ParsedMessage): Promise<void> {
   console.log(`${TAG} iniciando — instancia: ${msg.instanceName}, tipo: ${mediaType}`)
 
   // 1. Find active agent + instance token
-  const agent = await queryOne<Agent & { instance_token: string | null }>(
+  const agent = await queryOne<Agent>(
     `SELECT a.id, a.name, a.system_prompt, a.model, a.temperature,
-            a.instance_id, a.auto_reply_all, a.agent_type, a.flow_id, a.history_reset_at,
+            a.instance_id, a.auto_reply_all, a.identify_as_agent, a.agent_type, a.flow_id, a.history_reset_at,
             i.instance_token
      FROM agents a
      JOIN instances i ON i.id = a.instance_id
@@ -46,7 +53,6 @@ export async function processMessage(msg: ParsedMessage): Promise<void> {
 
   if (!agent) {
     console.warn(`${TAG} no active agent for instance "${msg.instanceName}"`)
-    // Even without agent, save the contact and message for visibility
     await saveContactAndMessage(msg, null, phone)
     return
   }
@@ -59,7 +65,6 @@ export async function processMessage(msg: ParsedMessage): Promise<void> {
   // Save incoming message
   await saveMessage(agent.instance_id!, msg, false)
 
-  // Check contact status
   if (contact.status === "ignored") {
     console.log(`${TAG} contact ignored: ${phone}`)
     return
@@ -70,9 +75,7 @@ export async function processMessage(msg: ParsedMessage): Promise<void> {
     return
   }
 
-  // status === "active" → proceed with agent loop
-
-  // 3. Resolve media (audio → transcription)
+  // 3. Resolve media (audio -> transcription)
   let finalText = msg.text
   let imageBase64: string | null = msg.imageBase64
 
@@ -104,7 +107,25 @@ export async function processMessage(msg: ParsedMessage): Promise<void> {
     console.log(`${TAG} Redis history: ${history.length} msgs`)
   }
 
-  // 5. Resolve OpenAI key
+  // 5. AgentContext for tools
+  const instanceToken = agent.instance_token ?? env.EVOLUTION_API_KEY
+  const agentContext: AgentContext = {
+    agent_id:       agent.id,
+    user_id:        env.USER_ID,
+    instance_id:    agent.instance_id!,
+    instance_name:  msg.instanceName,
+    instance_token: instanceToken,
+    remote_jid:     msg.remoteJid,
+    telefone:       phone,
+    api_url:        env.EVOLUTION_API_URL,
+    api_key:        env.EVOLUTION_API_KEY,
+  }
+
+  // 6. Load tools + capabilities
+  const { tools, capabilityIds } = await loadToolsForAgent(agent.id, agentContext, pool)
+  console.log(`${TAG} tools: [${Object.keys(tools).join(", ")}]`)
+
+  // 6b. Resolve OpenAI key
   const { openaiApiKey } = await getPlatformConfig()
   const resolvedKey = openaiApiKey ?? env.OPENAI_API_KEY ?? ""
 
@@ -113,10 +134,92 @@ export async function processMessage(msg: ParsedMessage): Promise<void> {
     return
   }
 
-  // 6. Build system prompt
-  const systemPrompt = buildSystemPrompt(agent)
+  // 7. Pre-flight: pending intake questions
+  let pendingCtx = ""
+  if ("consultarQuestoesIniciais" in tools) {
+    try {
+      const questions = await query<{ question: string; field_name: string }>(
+        `SELECT question, field_name FROM agent_intake_questions
+         WHERE agent_id = $1 AND active = true ORDER BY order_index`,
+        [agent.id]
+      )
 
-  // 7. Build messages
+      if (questions.length > 0) {
+        const leadRow = await queryOne<{ data: Record<string, unknown> }>(
+          `SELECT data FROM leads WHERE agent_id = $1 AND remote_jid = $2`,
+          [agent.id, msg.remoteJid]
+        )
+
+        const answered = new Set(Object.keys(leadRow?.data ?? {}))
+        const pending = questions.filter((q) => !answered.has(q.field_name))
+
+        if (pending.length > 0) {
+          pendingCtx = `\n\nPERGUNTAS DE QUALIFICACAO PENDENTES (${pending.length} restantes — faca UMA por vez):\n` +
+            pending.map((q, i) => `${i + 1}. "${q.question}" → ao receber resposta: chame salvarInformacaoCliente(chave="${q.field_name}", valor=<resposta do contato>)`).join("\n") +
+            `\n\nREGRA OBRIGATORIA: Apos cada resposta recebida, SEMPRE chame salvarInformacaoCliente com o field_name indicado acima ANTES de fazer a proxima pergunta. Nunca pule esta etapa.`
+          console.log(`${TAG} ${pending.length} pending questions injected`)
+        }
+      }
+    } catch (e) {
+      console.warn(`${TAG} intake questions error (non-fatal):`, e)
+    }
+  }
+
+  // 7b. Flow executor (roteirizado mode)
+  let flowScript = ""
+  if (agent.agent_type === "roteirizado") {
+    if (redis) {
+      try {
+        const handled = await executeFlow({
+          agentId:           agent.id,
+          instanceName:      msg.instanceName,
+          remoteJid:         msg.remoteJid,
+          userMessage:       finalText,
+          redis,
+          db:                pool,
+          agentContext,
+          tools,
+          instanceToken,
+          openaiApiKey:      resolvedKey,
+          agentModel:        agent.model ?? "gpt-4o-mini",
+          agentTemperature:  agent.temperature ?? 0.7,
+          agentSystemPrompt: agent.system_prompt ?? "",
+        })
+        if (handled) {
+          console.log(`${TAG} flow executor handled message — skipping LLM`)
+          return
+        }
+      } catch (e) {
+        console.warn(`${TAG} flow executor error (non-fatal, falling back to LLM):`, e)
+      }
+    } else {
+      console.log(`${TAG} Redis unavailable — using legacy flowToScript injection`)
+    }
+
+    // Legacy / fallback: inject flow as natural-language script into system prompt
+    try {
+      if (agent.flow_id) {
+        const flowRow = await queryOne<{ flow_data: Record<string, unknown> }>(
+          `SELECT flow_data FROM flows WHERE id = $1`,
+          [agent.flow_id]
+        )
+
+        if (flowRow?.flow_data) {
+          const raw = flowRow.flow_data
+          if (!raw.nodes && !raw.edges) {
+            flowScript = flowToScript(raw as FlowData)
+            console.log(`${TAG} legacy flow injected (${flowScript.length} chars)`)
+          }
+        }
+      }
+    } catch (e) {
+      console.warn(`${TAG} legacy flow error (non-fatal):`, e)
+    }
+  }
+
+  // 8. Build messages
+  const systemPrompt = buildSystemPrompt(agent as any, Object.keys(tools), capabilityIds) + pendingCtx + flowScript
+
   type TextPart  = { type: "text"; text: string }
   type ImagePart = { type: "image"; image: string }
   type UserMsg   = { role: "user"; content: string | Array<TextPart | ImagePart> }
@@ -137,7 +240,7 @@ export async function processMessage(msg: ParsedMessage): Promise<void> {
     lastUserMsg,
   ]
 
-  // 8. Agentic loop
+  // 9. Agentic loop
   const openai = createOpenAI({ apiKey: resolvedKey })
 
   console.log(`${TAG} calling LLM (${agent.model ?? "gpt-4o-mini"})...`)
@@ -147,19 +250,19 @@ export async function processMessage(msg: ParsedMessage): Promise<void> {
     maxOutputTokens: 1000,
     system: systemPrompt,
     messages,
+    tools: Object.keys(tools).length > 0 ? tools : undefined,
     maxSteps: 5,
   })
 
   console.log(`${TAG} LLM responded — finishReason: ${result.finishReason}, steps: ${result.steps.length}`)
 
-  // 9. Send response
+  // 10. Send response
   const reply = result.text?.trim()
   if (!reply) {
     console.warn(`${TAG} no text in response (finishReason: ${result.finishReason})`)
     return
   }
 
-  const instanceToken = agent.instance_token ?? undefined
   const sent = await sendWithFragmentation(msg.instanceName, msg.remoteJid, reply, instanceToken)
 
   if (sent) {
@@ -175,7 +278,7 @@ export async function processMessage(msg: ParsedMessage): Promise<void> {
     console.error(`${TAG} message send failed — not saved`)
   }
 
-  // 10. Persist context in Redis
+  // 11. Persist context in Redis
   if (redis) {
     const ts = Date.now()
     const updated = [
@@ -203,14 +306,12 @@ async function upsertContact(
   pushName: string,
   autoReplyAll: boolean
 ): Promise<ContactRecord> {
-  // Check if contact exists
   const existing = await queryOne<ContactRecord>(
     `SELECT id, status FROM whatsapp_contacts WHERE instance_id = $1 AND phone = $2`,
     [instanceId, phone]
   )
 
   if (existing) {
-    // Update push_name and updated_at
     if (pushName) {
       await execute(
         `UPDATE whatsapp_contacts SET push_name = $1, updated_at = now() WHERE id = $2`,
@@ -220,7 +321,6 @@ async function upsertContact(
     return existing
   }
 
-  // New contact — status depends on agent config
   const status = autoReplyAll ? "active" : "pending"
   const rows = await query<ContactRecord>(
     `INSERT INTO whatsapp_contacts (instance_id, remote_jid, phone, push_name, status)
@@ -245,7 +345,6 @@ async function saveMessage(
     const content = msg.text || (msg.audioBase64 ? "[audio]" : msg.imageBase64 ? "[imagem]" : null)
     const msgType = msg.audioBase64 ? "audio" : msg.imageBase64 ? "image" : "text"
 
-    // Convert timestamp: can be epoch number, ISO string, or missing
     let ts = Math.floor(Date.now() / 1000)
     if (typeof msg.timestamp === "number" && msg.timestamp > 0) {
       ts = msg.timestamp
@@ -270,7 +369,6 @@ async function saveContactAndMessage(
   phone: string
 ): Promise<void> {
   if (!instanceId) {
-    // Try to find instance_id from instance name
     const inst = await queryOne<{ id: string }>(
       `SELECT id FROM instances WHERE evolution_instance_name = $1`,
       [msg.instanceName]
@@ -284,19 +382,6 @@ async function saveContactAndMessage(
 }
 
 // -- Helpers ------------------------------------------------------------------
-
-function buildSystemPrompt(agent: Agent): string {
-  const base = agent.system_prompt ?? "Voce e um assistente de atendimento via WhatsApp."
-  return `${base}
-
----
-Regras de formatacao WhatsApp:
-- Use *negrito* para destaques (nao **negrito**)
-- Use _italico_ para enfase suave
-- Mensagens curtas e naturais — evite paredoes de texto
-- Nunca use markdown com # ou ## — WhatsApp nao suporta
-- Seja conversacional como um humano, nao como um bot`
-}
 
 async function transcribeAudio(base64Audio: string, apiKey: string): Promise<string | null> {
   try {
