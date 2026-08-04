@@ -2,10 +2,10 @@
 import { generateText } from "ai"
 import { createOpenAI } from "@ai-sdk/openai"
 import { env } from "./env.js"
-import { query, queryOne } from "./db.js"
+import { query, queryOne, execute } from "./db.js"
 import { getRedis, contextKey, loadContext, saveContext, type ConversationMessage } from "./redis.js"
 import { sendWithFragmentation } from "./fragmentation.js"
-import { getPlatformConfig, invalidatePlatformConfig } from "./platform.js"
+import { getPlatformConfig } from "./platform.js"
 import type { ParsedMessage } from "./evolution.js"
 
 // -- Types --------------------------------------------------------------------
@@ -27,6 +27,7 @@ interface Agent {
 
 export async function processMessage(msg: ParsedMessage): Promise<void> {
   const TAG = `[processor][${msg.remoteJid.split("@")[0]}]`
+  const phone = msg.remoteJid.split("@")[0]
 
   const mediaType = msg.audioBase64 ? "audio" : msg.imageBase64 ? "imagem" : "texto"
   console.log(`${TAG} iniciando — instancia: ${msg.instanceName}, tipo: ${mediaType}`)
@@ -44,29 +45,31 @@ export async function processMessage(msg: ParsedMessage): Promise<void> {
 
   if (!agent) {
     console.warn(`${TAG} no active agent for instance "${msg.instanceName}"`)
+    // Even without agent, save the contact and message for visibility
+    await saveContactAndMessage(msg, null, phone)
     return
   }
   console.log(`${TAG} agent: "${agent.name}" (id: ${agent.id})`)
 
-  // 2. Check contact permission
+  // 2. Upsert whatsapp_contacts + check permission
   const autoReplyAll = agent.auto_reply_all ?? true
+  const contact = await upsertContact(agent.instance_id!, msg.remoteJid, phone, msg.pushName, autoReplyAll)
 
-  const control = await queryOne<{ is_active: boolean }>(
-    `SELECT is_active FROM chat_controls WHERE instance_id = $1 AND remote_jid = $2`,
-    [agent.instance_id, msg.remoteJid]
-  )
+  // Save incoming message
+  await saveMessage(agent.instance_id!, msg, false)
 
-  if (autoReplyAll) {
-    if (control && control.is_active === false) {
-      console.log(`${TAG} contact blocked`)
-      return
-    }
-  } else {
-    if (!control || control.is_active !== true) {
-      console.log(`${TAG} contact not authorized (whitelist mode)`)
-      return
-    }
+  // Check contact status
+  if (contact.status === "ignored") {
+    console.log(`${TAG} contact ignored: ${phone}`)
+    return
   }
+
+  if (contact.status === "pending") {
+    console.log(`${TAG} contact pending approval: ${phone}`)
+    return
+  }
+
+  // status === "active" → proceed with agent loop
 
   // 3. Resolve media (audio → transcription)
   let finalText = msg.text
@@ -158,6 +161,15 @@ export async function processMessage(msg: ParsedMessage): Promise<void> {
   await sendWithFragmentation(msg.instanceName, msg.remoteJid, reply)
   console.log(`${TAG} message sent`)
 
+  // Save assistant message
+  await saveMessage(agent.instance_id!, {
+    ...msg,
+    text: reply,
+    messageId: "",
+    isFromMe: true,
+    timestamp: Math.floor(Date.now() / 1000),
+  }, true)
+
   // 10. Persist context in Redis
   if (redis) {
     const ts = Date.now()
@@ -170,6 +182,91 @@ export async function processMessage(msg: ParsedMessage): Promise<void> {
       console.warn(`${TAG} Redis save failed (non-fatal):`, e)
     )
   }
+}
+
+// -- Contact management -------------------------------------------------------
+
+interface ContactRecord {
+  id: string
+  status: string
+}
+
+async function upsertContact(
+  instanceId: string,
+  remoteJid: string,
+  phone: string,
+  pushName: string,
+  autoReplyAll: boolean
+): Promise<ContactRecord> {
+  // Check if contact exists
+  const existing = await queryOne<ContactRecord>(
+    `SELECT id, status FROM whatsapp_contacts WHERE instance_id = $1 AND phone = $2`,
+    [instanceId, phone]
+  )
+
+  if (existing) {
+    // Update push_name and updated_at
+    if (pushName) {
+      await execute(
+        `UPDATE whatsapp_contacts SET push_name = $1, updated_at = now() WHERE id = $2`,
+        [pushName, existing.id]
+      )
+    }
+    return existing
+  }
+
+  // New contact — status depends on agent config
+  const status = autoReplyAll ? "active" : "pending"
+  const rows = await query<ContactRecord>(
+    `INSERT INTO whatsapp_contacts (instance_id, remote_jid, phone, push_name, status)
+     VALUES ($1, $2, $3, $4, $5)
+     ON CONFLICT (instance_id, phone) DO UPDATE SET push_name = $4, updated_at = now()
+     RETURNING id, status`,
+    [instanceId, remoteJid, phone, pushName || null, status]
+  )
+
+  console.log(`[contacts] new contact: ${phone} → ${status}`)
+  return rows[0] ?? { id: "", status }
+}
+
+// -- Message storage ----------------------------------------------------------
+
+async function saveMessage(
+  instanceId: string,
+  msg: ParsedMessage,
+  fromMe: boolean
+): Promise<void> {
+  try {
+    const content = msg.text || (msg.audioBase64 ? "[audio]" : msg.imageBase64 ? "[imagem]" : null)
+    const msgType = msg.audioBase64 ? "audio" : msg.imageBase64 ? "image" : "text"
+
+    await execute(
+      `INSERT INTO conversation_messages (instance_id, remote_jid, message_id, from_me, content, message_type, timestamp)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [instanceId, msg.remoteJid, msg.messageId || null, fromMe, content, msgType, msg.timestamp || Math.floor(Date.now() / 1000)]
+    )
+  } catch (e) {
+    console.warn("[messages] save non-fatal:", e instanceof Error ? e.message : e)
+  }
+}
+
+async function saveContactAndMessage(
+  msg: ParsedMessage,
+  instanceId: string | null,
+  phone: string
+): Promise<void> {
+  if (!instanceId) {
+    // Try to find instance_id from instance name
+    const inst = await queryOne<{ id: string }>(
+      `SELECT id FROM instances WHERE evolution_instance_name = $1`,
+      [msg.instanceName]
+    )
+    instanceId = inst?.id ?? null
+  }
+  if (!instanceId) return
+
+  await upsertContact(instanceId, msg.remoteJid, phone, msg.pushName, true)
+  await saveMessage(instanceId, msg, false)
 }
 
 // -- Helpers ------------------------------------------------------------------

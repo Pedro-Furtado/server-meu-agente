@@ -10,6 +10,8 @@ const MIGRATIONS = [
     evolution_instance_name TEXT UNIQUE,
     instance_token TEXT,
     status TEXT DEFAULT 'disconnected',
+    profile_name TEXT,
+    owner_jid TEXT,
     created_at TIMESTAMPTZ DEFAULT now()
   )`,
 
@@ -117,6 +119,31 @@ const MIGRATIONS = [
   `CREATE INDEX IF NOT EXISTS idx_agents_active ON agents(active)`,
   `CREATE INDEX IF NOT EXISTS idx_chat_controls_lookup ON chat_controls(instance_id, remote_jid)`,
   `CREATE INDEX IF NOT EXISTS idx_customer_data_lookup ON customer_data(agent_id, remote_jid)`,
+  `CREATE TABLE IF NOT EXISTS whatsapp_contacts (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    instance_id UUID NOT NULL REFERENCES instances(id) ON DELETE CASCADE,
+    remote_jid TEXT NOT NULL,
+    phone TEXT NOT NULL,
+    push_name TEXT,
+    status TEXT DEFAULT 'pending',
+    created_at TIMESTAMPTZ DEFAULT now(),
+    updated_at TIMESTAMPTZ DEFAULT now(),
+    UNIQUE(instance_id, phone)
+  )`,
+  `CREATE TABLE IF NOT EXISTS conversation_messages (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    instance_id UUID NOT NULL REFERENCES instances(id) ON DELETE CASCADE,
+    remote_jid TEXT NOT NULL,
+    message_id TEXT,
+    from_me BOOLEAN DEFAULT false,
+    content TEXT,
+    message_type TEXT DEFAULT 'text',
+    timestamp BIGINT,
+    created_at TIMESTAMPTZ DEFAULT now()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_whatsapp_contacts_lookup ON whatsapp_contacts(instance_id, phone)`,
+  `CREATE INDEX IF NOT EXISTS idx_whatsapp_contacts_status ON whatsapp_contacts(instance_id, status)`,
+  `CREATE INDEX IF NOT EXISTS idx_conversation_messages_jid ON conversation_messages(instance_id, remote_jid, timestamp DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_leads_lookup ON leads(agent_id, remote_jid)`,
   `CREATE INDEX IF NOT EXISTS idx_products_agent ON products(agent_id)`,
   `CREATE INDEX IF NOT EXISTS idx_appointments_agent ON appointments(agent_id)`,
