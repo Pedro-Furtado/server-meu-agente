@@ -160,17 +160,20 @@ export async function processMessage(msg: ParsedMessage): Promise<void> {
   }
 
   const instanceToken = agent.instance_token ?? undefined
-  await sendWithFragmentation(msg.instanceName, msg.remoteJid, reply, instanceToken)
-  console.log(`${TAG} message sent`)
+  const sent = await sendWithFragmentation(msg.instanceName, msg.remoteJid, reply, instanceToken)
 
-  // Save assistant message
-  await saveMessage(agent.instance_id!, {
-    ...msg,
-    text: reply,
-    messageId: "",
-    isFromMe: true,
-    timestamp: Math.floor(Date.now() / 1000),
-  }, true)
+  if (sent) {
+    console.log(`${TAG} message sent`)
+    await saveMessage(agent.instance_id!, {
+      ...msg,
+      text: reply,
+      messageId: "",
+      isFromMe: true,
+      timestamp: Math.floor(Date.now() / 1000),
+    }, true)
+  } else {
+    console.error(`${TAG} message send failed — not saved`)
+  }
 
   // 10. Persist context in Redis
   if (redis) {

@@ -35,8 +35,9 @@ export async function sendWithFragmentation(
   remoteJid: string,
   texto: string,
   token?: string
-): Promise<void> {
+): Promise<boolean> {
   const fragmentos = fragmentarTexto(texto)
+  let allSent = true
 
   for (const frag of fragmentos) {
     if (!frag.trim()) continue
@@ -46,8 +47,11 @@ export async function sendWithFragmentation(
       await sleep(calcularDelayDigitacao(frag, "normal"))
     }
 
-    await sendText(instanceName, remoteJid, frag, token)
+    const ok = await sendText(instanceName, remoteJid, frag, token)
+    if (!ok) allSent = false
 
     if (fragmentos.length > 1) await sleep(300)
   }
+
+  return allSent
 }
