@@ -169,7 +169,7 @@ export async function processMessage(msg: ParsedMessage): Promise<void> {
   if (agent.agent_type === "roteirizado") {
     if (redis) {
       try {
-        const handled = await executeFlow({
+        const flowMessages = await executeFlow({
           agentId:           agent.id,
           instanceName:      msg.instanceName,
           remoteJid:         msg.remoteJid,
@@ -184,8 +184,18 @@ export async function processMessage(msg: ParsedMessage): Promise<void> {
           agentTemperature:  agent.temperature ?? 0.7,
           agentSystemPrompt: agent.system_prompt ?? "",
         })
-        if (handled) {
+        if (flowMessages) {
           console.log(`${TAG} flow executor handled message — skipping LLM`)
+          // Save conversation context to Redis
+          const ts = Date.now()
+          const updated = [
+            ...ctxMsgs,
+            { role: "user" as const, content: finalText, ts },
+            ...flowMessages.map((text) => ({ role: "assistant" as const, content: text, ts })),
+          ]
+          await saveContext(redis, redisKey, updated).catch((e) =>
+            console.warn(`${TAG} Redis save failed (non-fatal):`, e)
+          )
           return
         }
       } catch (e) {

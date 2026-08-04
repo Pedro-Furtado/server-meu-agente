@@ -232,7 +232,7 @@ function evalCondition(cond: FlowCondition, vars: Record<string, string>): boole
     case "contains":   return val.toLowerCase().includes((cond.value ?? "").toLowerCase())
     case "exists":     return val.length > 0
     case "not_exists": return val.length === 0
-    default:           return false
+    default:           return null
   }
 }
 
@@ -465,10 +465,10 @@ export interface ExecuteFlowOpts {
 /**
  * Try to handle the incoming message using the hybrid flow executor.
  *
- * Returns `true`  → flow handled it (LLM used only for voice/validation), skip main agentic loop.
- * Returns `false` → flow not applicable (no FlowGraph / legacy format), use LLM.
+ * Returns `string[]` → flow handled it, array contains all messages sent to user.
+ * Returns `null`     → flow not applicable (no FlowGraph / legacy format), use LLM.
  */
-export async function executeFlow(opts: ExecuteFlowOpts): Promise<boolean> {
+export async function executeFlow(opts: ExecuteFlowOpts): Promise<string[] | null> {
   const { agentId, instanceName, instanceToken, remoteJid, userMessage, redis, db, agentContext } = opts
   const TAG = `[flow][${remoteJid.split("@")[0]}]`
 
@@ -483,7 +483,7 @@ export async function executeFlow(opts: ExecuteFlowOpts): Promise<boolean> {
 
   if (!agentRow?.flow_id) {
     console.log(`${TAG} no flow_id set on agent`)
-    return false
+    return null
   }
 
   const flowResult = await db.query(
@@ -494,14 +494,14 @@ export async function executeFlow(opts: ExecuteFlowOpts): Promise<boolean> {
 
   if (!flowRow?.flow_data) {
     console.log(`${TAG} no active flow`)
-    return false
+    return null
   }
 
   const raw = flowRow.flow_data as Record<string, unknown>
 
   if (!raw.nodes || !raw.edges || !raw.startNodeId) {
     console.log(`${TAG} legacy flow format → LLM path`)
-    return false
+    return null
   }
 
   const graph  = raw as unknown as FlowGraph
@@ -518,8 +518,11 @@ export async function executeFlow(opts: ExecuteFlowOpts): Promise<boolean> {
 
   // ── Send helpers ──────────────────────────────────────────────────────────
 
+  const sentMessages: string[] = []
+
   async function sendRaw(text: string): Promise<void> {
     await sendWithFragmentation(instanceName, remoteJid, text, instanceToken)
+    sentMessages.push(text)
   }
 
   // ── Load or init state ────────────────────────────────────────────────────
@@ -560,7 +563,7 @@ export async function executeFlow(opts: ExecuteFlowOpts): Promise<boolean> {
           if (result.naturalReply) await sendRaw(result.naturalReply)
           state.updatedAt = Date.now()
           await saveState(redis, agentId, remoteJid, state)
-          return true
+          return sentMessages
         }
 
         // If question is about phone and user says "use this number" → substitute JID phone
@@ -634,7 +637,7 @@ export async function executeFlow(opts: ExecuteFlowOpts): Promise<boolean> {
           await sendRaw(reply || `${errMsg}${question ? `\n\n${question}` : ""}`)
           state.updatedAt = Date.now()
           await saveState(redis, agentId, remoteJid, state)
-          return true
+          return sentMessages
         }
       }
     }
@@ -660,7 +663,7 @@ export async function executeFlow(opts: ExecuteFlowOpts): Promise<boolean> {
           if (result.naturalReply) await sendRaw(result.naturalReply)
           state.updatedAt = Date.now()
           await saveState(redis, agentId, remoteJid, state)
-          return true
+          return sentMessages
         }
 
         matched = result.matched
@@ -682,14 +685,14 @@ export async function executeFlow(opts: ExecuteFlowOpts): Promise<boolean> {
     if (++chainSteps > MAX_CHAIN_STEPS) {
       console.warn(`${TAG} chain exceeded ${MAX_CHAIN_STEPS} steps — aborting`)
       await clearState(redis, agentId, remoteJid)
-      return true
+      return sentMessages
     }
 
     const n = node(graph, state.currentNodeId)
     if (!n) {
       console.warn(`${TAG} node "${state.currentNodeId}" not found`)
       await clearState(redis, agentId, remoteJid)
-      return true
+      return sentMessages
     }
 
     state.stepCount++
@@ -911,13 +914,13 @@ export async function executeFlow(opts: ExecuteFlowOpts): Promise<boolean> {
 
         await clearState(redis, agentId, remoteJid)
         console.log(`${TAG} flow ended at encerrar`)
-        return true
+        return sentMessages
       }
 
       default: {
         console.warn(`${TAG} unknown node type "${(n as FlowNode).type}" — stopping`)
         await clearState(redis, agentId, remoteJid)
-        return true
+        return sentMessages
       }
     }
   }
