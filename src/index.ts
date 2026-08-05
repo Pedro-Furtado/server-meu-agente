@@ -2,7 +2,7 @@
 import express from "express"
 import { env } from "./env.js"
 import { parseGoPayload, type ParsedMessage } from "./evolution.js"
-import { processMessage } from "./process.js"
+import { processMessage, activateContact } from "./process.js"
 import { invalidatePlatformConfig } from "./platform.js"
 import { log } from "./logger.js"
 
@@ -82,6 +82,23 @@ app.post("/webhook/:instanceName?", (req, res) => {
   }
 
   debounceMessage(msg)
+})
+
+// -- Activate contact endpoint ------------------------------------------------
+
+app.post("/activate-contact", async (req, res) => {
+  const { instanceName, remoteJid } = req.body ?? {}
+  if (!instanceName || !remoteJid) {
+    return res.status(400).json({ error: "instanceName and remoteJid required" })
+  }
+
+  try {
+    const result = await activateContact(instanceName, remoteJid)
+    res.json(result)
+  } catch (err) {
+    log.error("activate", "activation error", err)
+    res.status(500).json({ ok: false, error: "internal_error" })
+  }
 })
 
 // -- Legacy endpoint (for backward compatibility with old webhook service) ----

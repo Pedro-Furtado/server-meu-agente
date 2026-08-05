@@ -12,11 +12,8 @@ const MIGRATIONS = [
     status TEXT DEFAULT 'disconnected',
     profile_name TEXT,
     owner_jid TEXT,
-    auto_activate_contacts BOOLEAN DEFAULT true,
     created_at TIMESTAMPTZ DEFAULT now()
   )`,
-
-  `ALTER TABLE instances ADD COLUMN IF NOT EXISTS auto_activate_contacts BOOLEAN DEFAULT true`,
 
   `CREATE TABLE IF NOT EXISTS agents (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

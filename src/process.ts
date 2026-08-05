@@ -29,7 +29,6 @@ interface Agent {
   flow_id: string | null
   history_reset_at: string | null
   instance_token: string | null
-  auto_activate_contacts: boolean | null
 }
 
 // -- Main export --------------------------------------------------------------
@@ -48,7 +47,6 @@ export async function processMessage(msg: ParsedMessage): Promise<void> {
     `SELECT a.id, a.name, a.system_prompt, a.model, a.temperature,
             a.instance_id, a.auto_reply_all, a.identify_as_agent, a.agent_type, a.flow_id, a.history_reset_at,
             i.instance_token
-     , i.auto_activate_contacts
      FROM agents a
      JOIN instances i ON i.id = a.instance_id
      WHERE a.active = true AND i.evolution_instance_name = $1
@@ -64,8 +62,7 @@ export async function processMessage(msg: ParsedMessage): Promise<void> {
   log.info(S, `agent: "${agent.name}" | model: ${agent.model ?? "gpt-4o-mini"} | type: ${agent.agent_type ?? "autonomo"}`)
 
   // 2. Upsert whatsapp_contacts + check permission
-  const autoActivate = agent.auto_activate_contacts ?? true
-  const contact = await upsertContact(agent.instance_id!, msg.remoteJid, phone, msg.pushName, autoActivate)
+  const contact = await upsertContact(agent.instance_id!, msg.remoteJid, phone, msg.pushName, agent.auto_reply_all)
 
   if (contact.status === "ignored") {
     log.debug(S, `contact ${phone} ignored`)
@@ -346,18 +343,155 @@ async function saveContactAndMessage(
   instanceId: string | null,
   phone: string
 ): Promise<void> {
-  let autoActivate = true
   if (!instanceId) {
-    const inst = await queryOne<{ id: string; auto_activate_contacts: boolean }>(
-      `SELECT id, auto_activate_contacts FROM instances WHERE evolution_instance_name = $1`,
+    const inst = await queryOne<{ id: string }>(
+      `SELECT id FROM instances WHERE evolution_instance_name = $1`,
       [msg.instanceName]
     )
     instanceId = inst?.id ?? null
-    autoActivate = inst?.auto_activate_contacts ?? true
   }
   if (!instanceId) return
 
-  await upsertContact(instanceId, msg.remoteJid, phone, msg.pushName, autoActivate)
+  // No agent = always pending
+  await upsertContact(instanceId, msg.remoteJid, phone, msg.pushName, false)
+}
+
+// -- Activate contact & process pending messages -----------------------------
+
+export async function activateContact(
+  instanceName: string,
+  remoteJid: string
+): Promise<{ ok: boolean; error?: string }> {
+  const S = "activate"
+  const phone = remoteJid.split("@")[0]
+
+  // Find agent for this instance
+  const agent = await queryOne<Agent>(
+    `SELECT a.id, a.name, a.system_prompt, a.model, a.temperature,
+            a.instance_id, a.auto_reply_all, a.identify_as_agent, a.agent_type, a.flow_id, a.history_reset_at,
+            i.instance_token
+     FROM agents a
+     JOIN instances i ON i.id = a.instance_id
+     WHERE a.active = true AND i.evolution_instance_name = $1
+     LIMIT 1`,
+    [instanceName]
+  )
+
+  if (!agent) {
+    log.warn(S, `no active agent for instance "${instanceName}"`)
+    return { ok: false, error: "no_agent" }
+  }
+
+  // Load conversation history from Redis
+  const redis = getRedis()
+  if (!redis) {
+    log.warn(S, "Redis unavailable — cannot load pending messages")
+    return { ok: false, error: "no_redis" }
+  }
+
+  const redisKey = contextKey(instanceName, remoteJid)
+  const resetAt = agent.history_reset_at ? new Date(agent.history_reset_at).getTime() : null
+  const ctxMsgs = await loadContext(redis, redisKey, resetAt)
+
+  // Find last user message to use as trigger
+  const lastUserMsg = [...ctxMsgs].reverse().find((m) => m.role === "user")
+
+  if (!lastUserMsg) {
+    log.info(S, `no pending user messages for ${phone} — nothing to process`)
+    return { ok: true }
+  }
+
+  log.info(S, `activating ${phone} — processing with last message: "${lastUserMsg.content.slice(0, 80)}"`)
+
+  // Use existing history (already in Redis), build messages for LLM
+  const history = ctxMsgs.map(({ role, content }) => ({ role, content }))
+
+  const instanceToken = agent.instance_token ?? env.EVOLUTION_API_KEY
+  const agentContext: AgentContext = {
+    agent_id:       agent.id,
+    user_id:        env.USER_ID,
+    instance_id:    agent.instance_id!,
+    instance_name:  instanceName,
+    instance_token: instanceToken,
+    remote_jid:     remoteJid,
+    telefone:       phone,
+    api_url:        env.EVOLUTION_API_URL,
+    api_key:        env.EVOLUTION_API_KEY,
+  }
+
+  const { tools, capabilityIds } = await loadToolsForAgent(agent.id, agentContext, pool)
+  const { openaiApiKey } = await getPlatformConfig()
+  const resolvedKey = openaiApiKey ?? env.OPENAI_API_KEY ?? ""
+
+  if (!resolvedKey) {
+    log.error(S, "OPENAI_API_KEY not configured")
+    return { ok: false, error: "no_openai_key" }
+  }
+
+  // Flow executor for roteirizado agents
+  if (agent.agent_type === "roteirizado") {
+    try {
+      const flowMessages = await executeFlow({
+        agentId:           agent.id,
+        instanceName,
+        remoteJid,
+        userMessage:       lastUserMsg.content,
+        redis,
+        db:                pool,
+        agentContext,
+        tools,
+        instanceToken,
+        openaiApiKey:      resolvedKey,
+        agentModel:        agent.model ?? "gpt-4o-mini",
+        agentTemperature:  agent.temperature ?? 0.7,
+        agentSystemPrompt: agent.system_prompt ?? "",
+      })
+      if (flowMessages) {
+        const ts = Date.now()
+        const msgs = Array.isArray(flowMessages) ? flowMessages : []
+        const updated = [
+          ...ctxMsgs,
+          ...msgs.map((text) => ({ role: "assistant" as const, content: text, ts })),
+        ]
+        await saveContext(redis, redisKey, updated).catch(() => {})
+        return { ok: true }
+      }
+    } catch (e) {
+      log.warn(S, "flow executor error (falling back to LLM)")
+    }
+  }
+
+  const systemPrompt = buildSystemPrompt(agent as any, Object.keys(tools), capabilityIds)
+
+  const openai = createOpenAI({ apiKey: resolvedKey })
+  const result = await generateText({
+    model: openai.chat(agent.model ?? "gpt-4o-mini"),
+    temperature: agent.temperature ?? 0.7,
+    maxOutputTokens: 1000,
+    system: systemPrompt,
+    messages: history.map((m) => ({ role: m.role, content: m.content })),
+    tools: Object.keys(tools).length > 0 ? tools : undefined,
+    maxSteps: 5,
+  })
+
+  const reply = result.text?.trim()
+  if (!reply) {
+    log.warn(S, "no text in LLM response")
+    return { ok: true }
+  }
+
+  log.msgOut(remoteJid, reply)
+  await sendWithFragmentation(instanceName, remoteJid, reply, instanceToken)
+
+  // Save assistant reply to Redis (don't duplicate user msg — it's already there)
+  const ts = Date.now()
+  const updated = [
+    ...ctxMsgs,
+    { role: "assistant" as const, content: reply, ts },
+  ]
+  await saveContext(redis, redisKey, updated).catch(() => {})
+
+  return { ok: true }
 }
 
 // -- Helpers ------------------------------------------------------------------
