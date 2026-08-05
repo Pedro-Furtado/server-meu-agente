@@ -4,6 +4,7 @@ import { env } from "./env.js"
 import { parseGoPayload, type ParsedMessage } from "./evolution.js"
 import { processMessage } from "./process.js"
 import { invalidatePlatformConfig } from "./platform.js"
+import { log } from "./logger.js"
 
 const app = express()
 app.use(express.json({ limit: "5mb" })) // GO sends base64 inline
@@ -42,10 +43,10 @@ function debounceMessage(msg: ParsedMessage): void {
       text: consolidatedText || last.text,
     }
 
-    console.log(`[debounce] ${msg.remoteJid.split("@")[0]} — ${accumulated.length} msgs consolidated`)
+    log.info("debounce", `${msg.remoteJid.split("@")[0]} — ${accumulated.length} msg(s) consolidated`)
 
     processMessage(consolidated).catch((err) => {
-      console.error("[index] processing error:", err)
+      log.error("processor", "processing error", err)
       if (err?.statusCode === 401 || String(err?.message).includes("Incorrect API key")) {
         invalidatePlatformConfig()
       }
@@ -66,20 +67,16 @@ app.post("/webhook/:instanceName?", (req, res) => {
   // Respond immediately — never block Evolution
   res.json({ received: true })
 
-  // Debug: log raw payload to identify field names
-  const raw = req.body
-  if (raw && typeof raw === "object") {
-    console.log("[webhook] keys:", Object.keys(raw), "instance:", raw.instance ?? raw.Instance ?? req.params.instanceName ?? "NOT_FOUND")
-  }
-
   // Pass instanceName from URL path as fallback
   const msg = parseGoPayload(req.body, req.params.instanceName)
   if (!msg) return
 
+  log.info("webhook", `instance: ${msg.instanceName} | from: ${msg.remoteJid.split("@")[0]} | event: ${msg.event}`)
+
   // Audio and image go straight to processing (no debounce for media)
   if (msg.audioBase64 || msg.imageBase64) {
     processMessage(msg).catch((err) => {
-      console.error("[index] media processing error:", err)
+      log.error("webhook", "media processing error", err)
     })
     return
   }
@@ -103,7 +100,7 @@ app.post("/process", (req, res) => {
   if (!msg) return
 
   processMessage(msg).catch((err) => {
-    console.error("[index] process error:", err)
+    log.error("processor", "process error", err)
   })
 })
 
@@ -114,13 +111,13 @@ import { runMigrations } from "./migrate.js"
 runMigrations(env.DATABASE_URL)
   .then(() => {
     app.listen(env.PORT, () => {
-      console.log(`[server] running on port ${env.PORT} (userId: ${env.USER_ID})`)
+      log.info("server", `running on port ${env.PORT} (userId: ${env.USER_ID})`)
     })
   })
   .catch((e) => {
-    console.error("[server] migration failed:", e)
+    log.error("server", "migration failed", e)
     // Start anyway — migrations might succeed on next restart
     app.listen(env.PORT, () => {
-      console.log(`[server] running on port ${env.PORT} (migrations failed, server started anyway)`)
+      log.warn("server", `running on port ${env.PORT} (migrations failed, started anyway)`)
     })
   })

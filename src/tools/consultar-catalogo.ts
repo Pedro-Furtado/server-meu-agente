@@ -6,8 +6,8 @@ import type pg from "pg"
 async function getCatalogIds(db: pg.Pool, agentId: string): Promise<string[] | null> {
   try {
     const result = await db.query(
-      `SELECT id FROM catalogs WHERE $1 = ANY(agent_ids) AND active = true`,
-      [agentId]
+      `SELECT id FROM catalogs WHERE agent_ids @> $1::jsonb AND active = true`,
+      [JSON.stringify([agentId])]
     )
     return result.rows.map((c: any) => c.id)
   } catch {

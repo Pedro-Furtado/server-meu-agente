@@ -18,8 +18,8 @@ Use quando o cliente descrever o que quer sem saber o nome exato:
     try {
       // Get catalog IDs linked to this agent
       const catResult = await db.query(
-        `SELECT id FROM catalogs WHERE $1 = ANY(agent_ids) AND active = true`,
-        [agentContext.agent_id]
+        `SELECT id FROM catalogs WHERE agent_ids @> $1::jsonb AND active = true`,
+        [JSON.stringify([agentContext.agent_id])]
       )
       const catalogIds = catResult.rows.map((c: any) => c.id)
 

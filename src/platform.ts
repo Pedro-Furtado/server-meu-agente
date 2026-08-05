@@ -1,6 +1,7 @@
 // src/platform.ts — Platform config + local DB for capabilities and tool-log
 import { env } from "./env.js"
 import { query, execute } from "./db.js"
+import { log } from "./logger.js"
 
 const platformFetch = (path: string, opts?: RequestInit) =>
   fetch(`${env.PLATFORM_URL}${path}`, {
@@ -72,6 +73,6 @@ export function logToolExecution(data: {
       data.durationMs,
     ]
   ).catch((e) => {
-    console.warn("[tool-log] insert failed:", e instanceof Error ? e.message : e)
+    log.warn("tool-log", "insert failed")
   })
 }

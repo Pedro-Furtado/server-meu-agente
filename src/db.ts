@@ -1,6 +1,7 @@
 // src/db.ts — Postgres client (replaces Supabase SDK)
 import pg from "pg"
 import { env } from "./env.js"
+import { log } from "./logger.js"
 
 const pool = new pg.Pool({
   connectionString: env.DATABASE_URL,
@@ -10,7 +11,7 @@ const pool = new pg.Pool({
 })
 
 pool.on("error", (err) => {
-  console.error("[db] unexpected pool error:", err.message)
+  log.error("db", "unexpected pool error", err)
 })
 
 export async function query<T = Record<string, unknown>>(

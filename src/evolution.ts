@@ -1,5 +1,6 @@
 // src/evolution.ts — Evolution GO API helpers
 import { env } from "./env.js"
+import { log } from "./logger.js"
 
 function makeHeaders(token?: string) {
   return {
@@ -21,7 +22,7 @@ export async function sendText(
     headers: makeHeaders(token),
     body: JSON.stringify({ number, text }),
   })
-  if (!res.ok) console.error("[evolution] sendText error:", await res.text())
+  if (!res.ok) log.error("evolution", `sendText failed: ${await res.text()}`)
   return res.ok
 }
 
@@ -60,7 +61,7 @@ export async function sendMedia(
     headers: makeHeaders(token),
     body: JSON.stringify(body),
   })
-  if (!res.ok) console.error("[evolution] sendMedia error:", await res.text())
+  if (!res.ok) log.error("evolution", `sendMedia failed: ${await res.text()}`)
   return res.ok
 }
 
@@ -80,7 +81,55 @@ export async function sendLocation(
     headers: makeHeaders(token),
     body: JSON.stringify({ number, latitude, longitude, name: name ?? "", address: address ?? "" }),
   })
-  if (!res.ok) console.error("[evolution] sendLocation error:", await res.text())
+  if (!res.ok) log.error("evolution", `sendLocation failed: ${await res.text()}`)
+  return res.ok
+}
+
+// -- Send button message ------------------------------------------------------
+
+export async function sendButton(
+  instanceName: string,
+  number: string,
+  title: string,
+  description: string,
+  footer: string,
+  buttons: Array<{
+    type: "reply" | "url" | "call" | "copy" | "pix"
+    displayText: string
+    id?: string
+    url?: string
+    phoneNumber?: string
+    copyCode?: string
+    key?: string
+    keyType?: string
+    name?: string
+    currency?: string
+  }>,
+  token?: string
+): Promise<boolean> {
+  const res = await fetch(`${env.EVOLUTION_API_URL}/send/button`, {
+    method: "POST",
+    headers: makeHeaders(token),
+    body: JSON.stringify({
+      number,
+      title,
+      description,
+      footer: footer || " ",
+      buttons: buttons.map((b) => ({
+        type: b.type,
+        displayText: b.displayText,
+        id: b.id,
+        url: b.url,
+        phoneNumber: b.phoneNumber,
+        copyCode: b.copyCode,
+        key: b.key,
+        keyType: b.keyType,
+        name: b.name,
+        currency: b.currency ?? "BRL",
+      })),
+    }),
+  })
+  if (!res.ok) log.error("evolution", `sendButton failed: ${await res.text()}`)
   return res.ok
 }
 
@@ -126,7 +175,29 @@ export function parseGoPayload(body: unknown, fallbackInstance?: string): Parsed
   const msg = data.Message as Record<string, unknown> ?? {}
 
   // Text — check both cases (GO can vary)
+  // Button responses come as buttonsResponseMessage or templateButtonReplyMessage
+  const btnResponse = (msg.buttonsResponseMessage ?? msg.ButtonsResponseMessage) as Record<string, unknown> | null
+  const tplBtnReply = (msg.templateButtonReplyMessage ?? msg.TemplateButtonReplyMessage) as Record<string, unknown> | null
+
+  // Button click response — Evolution GO nests inside Response.SelectedDisplayText
+  const btnResponseInner = (btnResponse?.Response ?? btnResponse?.response) as Record<string, unknown> | null
+  const tplBtnReplyInner = (tplBtnReply?.Response ?? tplBtnReply?.response) as Record<string, unknown> | null
+
   const text = (
+    // Button click: Response.SelectedDisplayText (Evolution GO PascalCase)
+    btnResponseInner?.SelectedDisplayText ??
+    btnResponseInner?.selectedDisplayText ??
+    // Fallback: flat fields (other implementations)
+    btnResponse?.selectedDisplayText ??
+    btnResponse?.SelectedDisplayText ??
+    btnResponse?.selectedId ??
+    btnResponse?.SelectedId ??
+    // Template button reply
+    tplBtnReplyInner?.SelectedDisplayText ??
+    tplBtnReplyInner?.selectedDisplayText ??
+    tplBtnReply?.selectedDisplayText ??
+    tplBtnReply?.selectedId ??
+    // Regular text
     (msg.conversation ?? msg.Conversation) as string ??
     (msg.extendedTextMessage as Record<string, unknown>)?.text ??
     (msg.ExtendedTextMessage as Record<string, unknown>)?.Text ??
@@ -144,7 +215,14 @@ export function parseGoPayload(body: unknown, fallbackInstance?: string): Parsed
   const imageCaption = imageMsg ? ((imageMsg.caption ?? imageMsg.Caption ?? null) as string | null) : null
 
   const hasContent = text.trim() || audioBase64 || imageBase64
-  if (!hasContent) return null
+  if (!hasContent) {
+    // Log unrecognized message types for debugging
+    const msgKeys = Object.keys(msg).filter((k) => k !== "messageContextInfo" && k !== "MessageContextInfo")
+    if (msgKeys.length > 0) {
+      log.debug("evolution", `unhandled message type — keys: [${msgKeys.join(", ")}]`)
+    }
+    return null
+  }
 
   // Filter old messages (>90s) — only if we have a numeric epoch
   const rawTs = info.Timestamp ?? info.timestamp ?? 0

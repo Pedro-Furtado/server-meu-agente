@@ -1,17 +1,25 @@
 // src/flow-executor.ts — Hybrid flow executor: deterministic structure + LLM conversational voice
 // Flow controls WHAT happens. LLM controls HOW it's said and validates user responses.
+//
+// Refactored for performance:
+// - Deterministic date/value parsing before LLM fallback
+// - "voltar"/"recomeçar" commands for user control
+// - Reduced unnecessary LLM calls
+// - Broken into focused functions
 
 import type pg                   from "pg"
 import type Redis                from "ioredis"
 import { generateText }          from "ai"
 import { createOpenAI }          from "@ai-sdk/openai"
 import { sendWithFragmentation } from "./fragmentation.js"
+import { sendButton } from "./evolution.js"
 import type { AgentContext }     from "./tools/types.js"
 import { env }                   from "./env.js"
+import { log }                   from "./logger.js"
 
-// ── Types (mirrored from lib/flow-types.ts) ──────────────────────────────────
+// ── Types ────────────────────────────────────────────────────────────────────
 
-type FlowNodeType = "inicio" | "mensagem" | "pergunta_aberta" | "input_validado" | "menu" | "condicao" | "switch_variavel" | "definir_variavel" | "acao" | "nota_interna" | "encerrar"
+type FlowNodeType = "inicio" | "mensagem" | "pergunta_aberta" | "input_validado" | "menu" | "botao" | "condicao" | "switch_variavel" | "definir_variavel" | "acao" | "nota_interna" | "encerrar"
 
 interface FlowMenuOption  { id: string; label: string }
 interface FlowSwitchCase  { id: string; value: string; label?: string }
@@ -33,23 +41,33 @@ interface FlowNodeData {
   toolParams?:     Record<string, string>
   resultVariable?: string
   displayFields?:  string[]
-  // input_validado
   validationType?: "email" | "telefone" | "numero" | "data"
   errorMessage?:   string
   maxAttempts?:    number
-  // definir_variavel
   setValue?: string
-  // switch_variavel
   cases?: FlowSwitchCase[]
-  // nota_interna
   tag?:      string
   tagValue?: string
-  // encerrar
   deactivateContact?: boolean
-  // mensagem / pergunta_aberta / menu / input_validado / encerrar
   useRawText?: boolean
-  // acao
   onError?: boolean
+  // botao
+  buttonMode?: "reply" | "cta" | "pix"
+  buttonTitle?: string
+  buttonDescription?: string
+  buttonFooter?: string
+  buttons?: Array<{
+    id: string
+    type: "reply" | "url" | "call" | "copy" | "pix"
+    displayText: string
+    url?: string
+    phoneNumber?: string
+    copyCode?: string
+    key?: string
+    keyType?: string
+    name?: string
+    currency?: string
+  }>
 }
 
 interface FlowNode {
@@ -74,13 +92,14 @@ interface FlowGraph {
   edges:       FlowEdge[]
 }
 
-// ── Per-contact flow state ────────────────────────────────────────────────────
+// ── Flow state ───────────────────────────────────────────────────────────────
 
 interface FlowState {
   agentFlowId:         string
   flowVersion:         number
   currentNodeId:       string
-  waitingFor:          "pergunta_aberta" | "menu" | "input_validado" | null
+  previousNodeId?:     string
+  waitingFor:          "pergunta_aberta" | "menu" | "input_validado" | "botao" | null
   variables:           Record<string, string>
   stepCount:           number
   validationAttempts?: number
@@ -104,17 +123,17 @@ async function loadState(redis: Redis, agentId: string, jid: string): Promise<Fl
 async function saveState(redis: Redis, agentId: string, jid: string, s: FlowState): Promise<void> {
   try {
     await redis.set(stateKey(agentId, jid), JSON.stringify(s), "EX", FLOW_STATE_TTL)
-  } catch (e) { console.warn("[flow-executor] save state failed:", e) }
+  } catch { log.warn("flow", "save state failed") }
 }
 
 async function clearState(redis: Redis, agentId: string, jid: string): Promise<void> {
   try { await redis.del(stateKey(agentId, jid)) }
-  catch (e) { console.warn("[flow-executor] clear state failed:", e) }
+  catch { log.warn("flow", "clear state failed") }
 }
 
-// ── Graph helpers ─────────────────────────────────────────────────────────────
+// ── Graph helpers ────────────────────────────────────────────────────────────
 
-function node(graph: FlowGraph, id: string): FlowNode | undefined {
+function findNode(graph: FlowGraph, id: string): FlowNode | undefined {
   return graph.nodes.find((n) => n.id === id)
 }
 
@@ -129,24 +148,156 @@ function nextNode(graph: FlowGraph, sourceId: string, handle?: string): string |
   return def?.target ?? edges[0]?.target ?? null
 }
 
-// ── Text helpers ──────────────────────────────────────────────────────────────
+// Find the node that leads TO a given node (for "voltar")
+function prevNode(graph: FlowGraph, targetId: string): string | null {
+  const edge = graph.edges.find((e) => e.target === targetId)
+  return edge?.source ?? null
+}
+
+// ── Text helpers ─────────────────────────────────────────────────────────────
 
 function interpolate(text: string, vars: Record<string, string>): string {
   return text.replace(/\{(\w+)\}/g, (_, k) => vars[k] ?? `{${k}}`)
 }
 
-// Formata resultado de tool em texto legível para WhatsApp
-// displayFields: undefined = todos os campos; array vazio = só nome; lista = campos incluídos
+// ── User commands (voltar, recomeçar) ────────────────────────────────────────
+
+const RESTART_PATTERNS = /^(recomecar|recomeçar|reiniciar|comecar\s+de\s+novo|começar\s+de\s+novo|resetar|reset|\/start)$/i
+const BACK_PATTERNS    = /^(voltar|volta|anterior|v)$/i
+
+function isRestartCommand(msg: string): boolean {
+  return RESTART_PATTERNS.test(msg.trim())
+}
+
+function isBackCommand(msg: string): boolean {
+  return BACK_PATTERNS.test(msg.trim())
+}
+
+// ── Deterministic date parser (pt-BR, UTC-3) ────────────────────────────────
+// Parse natural language dates WITHOUT LLM — only fallback to LLM for ambiguous cases
+
+const BR_OFFSET_H = -3
+
+function nowBR(): { year: number; month: number; day: number; dow: number; hours: number; minutes: number } {
+  const utc = new Date()
+  const br  = new Date(utc.getTime() + BR_OFFSET_H * 60 * 60 * 1000)
+  return {
+    year: br.getUTCFullYear(), month: br.getUTCMonth(), day: br.getUTCDate(),
+    dow: br.getUTCDay(), hours: br.getUTCHours(), minutes: br.getUTCMinutes(),
+  }
+}
+
+function pad(n: number): string { return String(n).padStart(2, "0") }
+
+function nextWeekdayBR(dow: number): { year: number; month: number; day: number } {
+  const br   = nowBR()
+  const diff = ((dow - br.dow + 7) % 7) || 7
+  const base = new Date(Date.UTC(br.year, br.month, br.day + diff))
+  return { year: base.getUTCFullYear(), month: base.getUTCMonth(), day: base.getUTCDate() }
+}
+
+/**
+ * Deterministic date parser. Returns YYYY-MM-DD or full ISO string.
+ * Returns null if unparseable — caller should fallback to LLM.
+ */
+function parseDateBR(text: string): { date: string; time: string | null } | null {
+  const t = text.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim()
+
+  // Extract time component
+  let hours: number | null = null
+  let minutes = 0
+  const timeMatch = t.match(/(?:as?\s+)?(\d{1,2})(?::(\d{2}))?(?:\s*h(?:oras?)?)?(?:\s|$)/i)
+  if (timeMatch) {
+    const h = parseInt(timeMatch[1], 10)
+    if (h >= 0 && h <= 23) {
+      hours = h
+      minutes = timeMatch[2] ? parseInt(timeMatch[2], 10) : 0
+    }
+  }
+
+  const br = nowBR()
+  let datePart: { year: number; month: number; day: number } | null = null
+
+  if (t.includes("amanha")) {
+    const base = new Date(Date.UTC(br.year, br.month, br.day + 1))
+    datePart = { year: base.getUTCFullYear(), month: base.getUTCMonth(), day: base.getUTCDate() }
+  } else if (t.includes("hoje")) {
+    datePart = { year: br.year, month: br.month, day: br.day }
+  } else if (/depois\s+de\s+amanha/.test(t)) {
+    const base = new Date(Date.UTC(br.year, br.month, br.day + 2))
+    datePart = { year: base.getUTCFullYear(), month: base.getUTCMonth(), day: base.getUTCDate() }
+  } else if (/segunda/.test(t))  { datePart = nextWeekdayBR(1) }
+  else if (/terca/.test(t))      { datePart = nextWeekdayBR(2) }
+  else if (/quarta/.test(t))     { datePart = nextWeekdayBR(3) }
+  else if (/quinta/.test(t))     { datePart = nextWeekdayBR(4) }
+  else if (/sexta/.test(t))      { datePart = nextWeekdayBR(5) }
+  else if (/sabado/.test(t))     { datePart = nextWeekdayBR(6) }
+  else if (/domingo/.test(t))    { datePart = nextWeekdayBR(0) }
+  else {
+    // dd/mm or dd/mm/yyyy
+    const dmMatch = t.match(/(\d{1,2})[\/\-\.](\d{1,2})(?:[\/\-\.](\d{2,4}))?/)
+    if (dmMatch) {
+      const day     = parseInt(dmMatch[1], 10)
+      const month   = parseInt(dmMatch[2], 10) - 1
+      const yearStr = dmMatch[3]
+      const year    = yearStr
+        ? (yearStr.length === 2 ? 2000 + parseInt(yearStr, 10) : parseInt(yearStr, 10))
+        : br.year
+      datePart = { year, month, day }
+    }
+  }
+
+  // ISO date already
+  if (/^\d{4}-\d{2}-\d{2}/.test(text.trim())) {
+    return { date: text.trim().slice(0, 10), time: hours !== null ? `${pad(hours)}:${pad(minutes)}` : null }
+  }
+
+  if (!datePart) {
+    // Only time, no date — return null for date part, caller can combine with context
+    if (hours !== null) {
+      return { date: `${br.year}-${pad(br.month + 1)}-${pad(br.day)}`, time: `${pad(hours)}:${pad(minutes)}` }
+    }
+    return null
+  }
+
+  const dateStr = `${datePart.year}-${pad(datePart.month + 1)}-${pad(datePart.day)}`
+  const timeStr = hours !== null ? `${pad(hours)}:${pad(minutes)}` : null
+  return { date: dateStr, time: timeStr }
+}
+
+/**
+ * Convert natural date text to YYYY-MM-DD deterministically.
+ * Returns original text if unparseable.
+ */
+function tryParseDateToISO(text: string): string {
+  const result = parseDateBR(text)
+  return result?.date ?? text
+}
+
+/**
+ * Convert natural date+time text to ISO 8601 with -03:00.
+ * Returns original text if unparseable.
+ */
+function tryParseDateTimeToISO(text: string, fallbackDate?: string): string {
+  const result = parseDateBR(text)
+  if (!result) return text
+
+  const date = result.date
+  const time = result.time ?? "09:00"
+  return `${date}T${time}:00-03:00`
+}
+
+// ── Format tool results ─────────────────────────────────────────────────────
+
 function formatToolResult(result: any, displayFields?: string[]): string {
   if (!result) return ""
   if (!result.sucesso) return result.erro ?? "Erro ao executar ação."
   const dados = result.dados
   if (!dados) return ""
 
-  // Helpers para controle de campos
   const show = (field: string) => !displayFields || displayFields.length === 0 || displayFields.includes(field)
 
-  // Lista de produtos (consultarCatalogo / buscarProdutoPorDescricao)
+  // Produtos (consultarCatalogo / buscarProdutoPorDescricao)
   if (Array.isArray(dados.produtos)) {
     if (dados.produtos.length === 0) return dados.mensagem ?? "Nenhum produto encontrado."
     return dados.produtos.map((p: any) => {
@@ -159,7 +310,40 @@ function formatToolResult(result: any, displayFields?: string[]): string {
     }).join("\n\n")
   }
 
-  // Agendamentos (consultarHorariosDisponiveis)
+  // Horários disponíveis (consultarHorariosDisponiveis)
+  if (Array.isArray(dados.horarios_disponiveis)) {
+    const lines: string[] = []
+    if (dados.data) {
+      const d = parseDateBR(dados.data)
+      const dateLabel = d ? dados.data : dados.data
+      lines.push(`Data: ${dateLabel}`)
+    }
+    if (dados.horario_atendimento) lines.push(`Horário de atendimento: ${dados.horario_atendimento}`)
+    if (dados.horarios_disponiveis.length === 0) {
+      lines.push("Nenhum horário disponível nesta data.")
+    } else {
+      lines.push(`Horários disponíveis (${dados.total_disponiveis}):`)
+      lines.push(dados.horarios_disponiveis.map((h: string) => `• ${h}`).join("\n"))
+    }
+    if (dados.horarios_ocupados?.length > 0) {
+      lines.push(`\nHorários ocupados (${dados.total_ocupados}):`)
+      lines.push(dados.horarios_ocupados.map((o: any) => `• ${o.inicio} — ${o.cliente}`).join("\n"))
+    }
+    return lines.join("\n")
+  }
+
+  // Agendamento confirmado (agendarCompromisso)
+  if (dados.confirmado && dados.data_hora) {
+    const dt = new Date(dados.data_hora)
+    const formatted = dt.toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo", dateStyle: "long", timeStyle: "short" })
+    const lines: string[] = []
+    if (dados.cliente) lines.push(`Cliente: ${dados.cliente}`)
+    lines.push(`Data/hora: ${formatted}`)
+    if (dados.duracao) lines.push(`Duração: ${dados.duracao} minutos`)
+    return lines.join("\n")
+  }
+
+  // Legacy: dados.horarios (array simples)
   if (Array.isArray(dados.horarios)) {
     if (dados.horarios.length === 0) return "Nenhum horário disponível."
     return dados.horarios.map((h: string) => `• ${h}`).join("\n")
@@ -172,7 +356,6 @@ function formatToolResult(result: any, displayFields?: string[]): string {
       .join("\n")
   }
 
-  // Fallback
   if (typeof dados === "string") return dados
   return JSON.stringify(dados)
 }
@@ -183,7 +366,7 @@ function formatMenu(text: string, options: FlowMenuOption[], vars: Record<string
   return `${header}\n\n${list}`
 }
 
-// ── Menu fuzzy matching ───────────────────────────────────────────────────────
+// ── Menu fuzzy matching ─────────────────────────────────────────────────────
 
 function matchOption(input: string, options: FlowMenuOption[]): FlowMenuOption | null {
   const t = input.trim().toLowerCase()
@@ -223,7 +406,7 @@ function levenshtein(a: string, b: string): number {
   return dp[m][n]
 }
 
-// ── Condition evaluation ─────────────────────────────────────────────────────
+// ── Condition evaluation ────────────────────────────────────────────────────
 
 function evalCondition(cond: FlowCondition, vars: Record<string, string>): boolean {
   const val = (vars[cond.variable] ?? "").trim()
@@ -236,56 +419,40 @@ function evalCondition(cond: FlowCondition, vars: Record<string, string>): boole
   }
 }
 
-/**
- * Uses LLM to semantically evaluate a condition.
- * Handles natural language like "pode ser", "claro", "com certeza" matching "sim".
- * Falls back to evalCondition() if LLM fails or no key.
- */
 async function aiEvalCondition(cond: FlowCondition, vars: Record<string, string>, ctx: LLMCtx): Promise<boolean> {
   if (!ctx.apiKey) return evalCondition(cond, vars)
   const val = (vars[cond.variable] ?? "").trim()
   if (!val) return evalCondition(cond, vars)
 
-  let prompt: string
-  switch (cond.operator) {
-    case "exists":
-    case "not_exists":
-      return evalCondition(cond, vars)
-    case "equals":
-      prompt = `A resposta do usuário foi: "${val}"\nO significado esperado é: "${cond.value}"\n\nA resposta do usuário expressa o mesmo significado que o esperado? Considere variações como "pode ser", "claro", "com certeza", "tá bom", "ok", "sim", "não" e equivalentes.\n\nResponda SOMENTE com "sim" ou "não".`
-      break
-    case "contains":
-      prompt = `A resposta do usuário foi: "${val}"\nVerifique se essa resposta contém ou expressa o conceito de: "${cond.value}"\n\nResponda SOMENTE com "sim" ou "não".`
-      break
-    default:
-      return evalCondition(cond, vars)
+  // Deterministic for simple operators
+  if (cond.operator === "exists" || cond.operator === "not_exists") {
+    return evalCondition(cond, vars)
   }
 
+  const prompt = cond.operator === "equals"
+    ? `A resposta do usuário foi: "${val}"\nO significado esperado é: "${cond.value}"\n\nA resposta expressa o mesmo significado? Considere variações como "pode ser", "claro", "ok", "sim", "não".\n\nResponda SOMENTE com "sim" ou "não".`
+    : `A resposta do usuário foi: "${val}"\nVerifique se contém ou expressa o conceito de: "${cond.value}"\n\nResponda SOMENTE com "sim" ou "não".`
+
   const result = await callLLM(
-    "Você é um avaliador objetivo. Analise apenas o significado semântico das mensagens.",
+    "Você é um avaliador objetivo. Analise apenas o significado semântico.",
     prompt,
     { ...ctx, temperature: 0 }
   )
   const answer = result.trim().toLowerCase()
   if (answer === "sim") return true
   if (answer === "não" || answer === "nao") return false
-  // LLM returned unexpected output — fall back to exact match
   return evalCondition(cond, vars)
 }
 
-// ── Input validation ──────────────────────────────────────────────────────────
+// ── Input validation ────────────────────────────────────────────────────────
 
 function validateInput(value: string, type: "email" | "telefone" | "numero" | "data"): boolean {
   const v = value.trim()
   switch (type) {
-    case "email":
-      return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)
-    case "telefone":
-      return v.replace(/\D/g, "").length >= 7
-    case "numero":
-      return /^-?\d+([.,]\d+)?$/.test(v)
-    case "data":
-      return /^\d{1,2}[\/\-\.]\d{1,2}([\/\-\.]\d{2,4})?$/.test(v) || !isNaN(Date.parse(v))
+    case "email":    return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)
+    case "telefone": return v.replace(/\D/g, "").length >= 7
+    case "numero":   return /^-?\d+([.,]\d+)?$/.test(v)
+    case "data":     return /^\d{1,2}[\/\-\.]\d{1,2}([\/\-\.]\d{2,4})?$/.test(v) || !isNaN(Date.parse(v))
   }
 }
 
@@ -299,29 +466,23 @@ function defaultErrorMessage(type?: string): string {
   }
 }
 
-/**
- * Detects whether the user is expressing intent to use their current WhatsApp number
- * instead of typing it. Uses fast regex first, then LLM fallback.
- * Examples: "pode usar esse mesmo", "é esse aqui", "use o desse WhatsApp".
- */
-async function detectUsarTelefoneContato(userMessage: string, ctx: LLMCtx): Promise<boolean> {
-  // Fast path: common Portuguese phrases indicating "use this number"
-  const lower = userMessage.toLowerCase()
-  const quickMatch = /(use\s+esse|usa\s+esse|pode\s+usar\s+esse|e\s+esse\s+mesmo|é\s+esse\s+mesmo|esse\s+aqui|desse\s+whatsapp|desse\s+zap|o\s+mesmo\s+numero|o\s+mesmo\s+número|ja\s+tem\s+meu|já\s+tem\s+meu|esse\s+que\s+estou|esse\s+que\s+to|esse\s+mesmo|o\s+desse|use\s+o\s+que\s+estou|use\s+o\s+que\s+to|proprio\s+numero|próprio\s+número|numero\s+daqui|número\s+daqui)/i.test(lower)
-  if (quickMatch) return true
+// ── "Usar telefone do contato" detection (regex-first, LLM fallback) ────────
 
+const USAR_TELEFONE_REGEX = /(use\s+esse|usa\s+esse|pode\s+usar\s+esse|e\s+esse\s+mesmo|é\s+esse\s+mesmo|esse\s+aqui|desse\s+whatsapp|desse\s+zap|o\s+mesmo\s+numero|o\s+mesmo\s+número|ja\s+tem\s+meu|já\s+tem\s+meu|esse\s+que\s+estou|esse\s+que\s+to|esse\s+mesmo|o\s+desse|use\s+o\s+que|proprio\s+numero|próprio\s+número|numero\s+daqui|número\s+daqui)/i
+
+async function detectUsarTelefoneContato(userMessage: string, ctx: LLMCtx): Promise<boolean> {
+  if (USAR_TELEFONE_REGEX.test(userMessage.toLowerCase())) return true
   if (!ctx.apiKey) return false
 
   const result = await callLLM(
-    "Você é um classificador objetivo. Responda apenas com 'sim' ou 'não'.",
-    `O usuário foi solicitado a informar seu número de telefone e respondeu: "${userMessage}"\n\nO usuário está dizendo que quer usar o próprio número do WhatsApp com que está conversando agora, sem precisar digitá-lo?\n\nResponda SOMENTE com "sim" ou "não".`,
+    "Responda apenas 'sim' ou 'não'.",
+    `O usuário foi solicitado a informar seu telefone e respondeu: "${userMessage}"\nEle quer usar o número do WhatsApp atual sem digitá-lo?\nResponda SOMENTE "sim" ou "não".`,
     { ...ctx, temperature: 0 }
   )
-
   return result.trim().toLowerCase() === "sim"
 }
 
-// ── LLM conversational layer ──────────────────────────────────────────────────
+// ── LLM layer ───────────────────────────────────────────────────────────────
 
 interface LLMCtx {
   apiKey:      string
@@ -331,15 +492,14 @@ interface LLMCtx {
 }
 
 function buildFlowSystemPrompt(base: string): string {
-  const baseClean = base?.trim() || "Você é um assistente de atendimento."
-  return `${baseClean}
+  return `${base?.trim() || "Você é um assistente de atendimento."}
 
 ---
-Você guia o usuário por um atendimento estruturado. Seja natural e conversacional como um atendente humano. Regras obrigatórias:
+Você guia o usuário por um atendimento estruturado. Seja natural e conversacional como um atendente humano. Regras:
 - Nunca mencione "fluxo", "roteiro" ou "script"
 - Mantenha informações exatas: links, valores, telefones, nomes, horários
-- Se o usuário enviar conversa casual ou pergunta fora do tema, responda brevemente e com simpatia, depois volte ao objetivo atual
-- Nunca seja mecânico ou robótico — fale como uma pessoa real`
+- Se o usuário enviar conversa casual, responda brevemente com simpatia e volte ao objetivo
+- Fale como uma pessoa real, nunca robótico`
 }
 
 async function callLLM(system: string, userPrompt: string, ctx: LLMCtx): Promise<string> {
@@ -354,79 +514,14 @@ async function callLLM(system: string, userPrompt: string, ctx: LLMCtx): Promise
       messages: [{ role: "user", content: userPrompt }],
     })
     return result.text?.trim() ?? ""
-  } catch (e) {
-    console.warn("[flow-executor] callLLM error (non-fatal):", e)
+  } catch {
+    log.warn("flow", "callLLM error (non-fatal)")
     return ""
   }
 }
 
-// -- LLM param normalization for tool calls in flow mode ----------------------
+// ── Naturalize text (LLM call — skipped when useRawText) ─────────────────────
 
-// Tools that need LLM to normalize params before execution
-const TOOLS_NEEDING_NORMALIZATION: Record<string, string> = {
-  consultarHorariosDisponiveis: "Converta o parametro 'data' para formato YYYY-MM-DD. Se o usuario escreveu por extenso (ex: 'amanha', 'segunda', '15/06'), converta para a data ISO correta.",
-  agendarCompromisso:           "Converta o parametro 'data' ou 'data_hora' para formato ISO 8601 com timezone -03:00 (ex: 2026-08-05T14:00:00-03:00). Se o usuario escreveu por extenso (ex: 'amanha as 14h'), converta. Mantenha os outros parametros iguais.",
-  gerarLinkPagamento:           "Converta o parametro 'valor' para numero decimal (ex: 'cinquenta reais' → '50.00', 'R$ 29,90' → '29.90'). Mantenha os outros parametros iguais.",
-  consultarCatalogo:            "Se houver texto em linguagem natural nos parametros, extraia filtros estruturados: 'busca' (palavras-chave do produto), 'categoria' (se mencionada), 'max_preco' (se mencionado limite de preco, como numero). Mantenha parametros ja estruturados iguais.",
-}
-
-async function normalizeToolParams(
-  toolName: string,
-  params: Record<string, string>,
-  ctx: LLMCtx
-): Promise<Record<string, string>> {
-  const instruction = TOOLS_NEEDING_NORMALIZATION[toolName]
-  if (!instruction || !ctx.apiKey) return params
-
-  // Skip if params look already normalized (YYYY-MM-DD date, numeric values, etc.)
-  const values = Object.values(params).join(" ")
-  if (!values.trim()) return params
-
-  const now = new Date()
-  const brNow = new Date(now.getTime() - 3 * 60 * 60 * 1000)
-  const today = brNow.toISOString().slice(0, 10)
-  const dayOfWeek = ["domingo", "segunda-feira", "terca-feira", "quarta-feira", "quinta-feira", "sexta-feira", "sabado"][brNow.getUTCDay()]
-
-  const prompt = `Hoje e ${today} (${dayOfWeek}). Horario atual: ${brNow.toISOString().slice(11, 16)} (Brasilia).
-
-Tool: ${toolName}
-Parametros recebidos: ${JSON.stringify(params)}
-
-${instruction}
-
-Responda APENAS com o JSON dos parametros corrigidos. Sem explicacao, sem markdown, sem crases. Apenas o JSON puro.`
-
-  try {
-    const result = await callLLM(
-      "Voce e um conversor de parametros. Converta valores em linguagem natural para formatos estruturados. Responda SOMENTE com JSON valido.",
-      prompt,
-      { ...ctx, temperature: 0 }
-    )
-
-    const cleaned = result.replace(/```json?\s*/g, "").replace(/```/g, "").trim()
-    const parsed = JSON.parse(cleaned)
-    if (typeof parsed === "object" && parsed !== null) {
-      // Merge: keep original keys, override with normalized values
-      const normalized = { ...params }
-      for (const [k, v] of Object.entries(parsed)) {
-        if (typeof v === "string" || typeof v === "number") {
-          normalized[k] = String(v)
-        }
-      }
-      console.log(`[flow-executor] params normalized for ${toolName}:`, JSON.stringify(params), "→", JSON.stringify(normalized))
-      return normalized
-    }
-  } catch (e) {
-    console.warn(`[flow-executor] param normalization failed for ${toolName} (using raw):`, e instanceof Error ? e.message : e)
-  }
-
-  return params
-}
-
-/**
- * Returns the text with a natural, human conversational tone.
- * Falls back to original text if LLM fails or no key.
- */
 async function naturalizeText(rawText: string, instruction: string, ctx: LLMCtx): Promise<string> {
   if (!rawText.trim() || !ctx.apiKey) return rawText
   const result = await callLLM(
@@ -437,41 +532,47 @@ async function naturalizeText(rawText: string, instruction: string, ctx: LLMCtx)
   return result || rawText
 }
 
-/**
- * Validates whether the user's message is a real answer to the pergunta_aberta.
- * If off-topic: generates a natural reply + re-asks.
- */
+// ── Pergunta validation (is the user answering or off-topic?) ────────────────
+// Preserves raw user message — normalization happens later at tool level.
+
 async function validatePerguntaResponse(
   question: string,
   userMessage: string,
   ctx: LLMCtx
 ): Promise<{ isAnswer: boolean; value: string; naturalReply: string }> {
-  const sys = buildFlowSystemPrompt(ctx.systemBase)
+  // Fast path: if message has >2 non-trivial words, it's almost certainly an answer
+  const words = userMessage.trim().split(/\s+/).filter((w) => w.length > 1)
+  if (words.length >= 3) {
+    return { isAnswer: true, value: userMessage.trim(), naturalReply: "" }
+  }
 
+  // Fast path: numbers, dates, emails — always valid answers
+  if (/^\d/.test(userMessage.trim()) || /[@\/\-]/.test(userMessage.trim())) {
+    return { isAnswer: true, value: userMessage.trim(), naturalReply: "" }
+  }
+
+  const sys = buildFlowSystemPrompt(ctx.systemBase)
   const classify = await callLLM(
     sys,
-    `A pergunta era: "${question}"\nO usuário respondeu: "${userMessage}"\n\nAnalise: a mensagem é uma resposta à pergunta (mesmo que vaga, curta, negativa ou parcial) — ou é completamente off-topic (saudação pura, pergunta não relacionada)?\n\nResponda SOMENTE com:\n- "sim:<valor a capturar>" se for qualquer tipo de resposta\n- "não" se for totalmente off-topic`,
+    `A pergunta era: "${question}"\nO usuário respondeu: "${userMessage}"\n\nÉ uma resposta à pergunta (mesmo vaga/curta) ou off-topic puro (saudação, pergunta não relacionada)?\n\nResponda SOMENTE "sim" ou "não". NÃO interprete ou reformate a resposta.`,
     ctx
   )
 
-  if (classify.startsWith("sim:")) {
-    const value = classify.slice(4).trim()
-    return { isAnswer: true, value: value || userMessage, naturalReply: "" }
+  const answer = classify.trim().toLowerCase().replace(/[^a-z]/g, "")
+  if (answer.startsWith("sim")) {
+    return { isAnswer: true, value: userMessage.trim(), naturalReply: "" }
   }
 
-  // Off-topic: generate natural reply + re-ask
   const reply = await callLLM(
     sys,
-    `O usuário enviou: "${userMessage}"\n\nResponda naturalmente a essa mensagem e depois, com gentileza e simpatia, volte a fazer esta pergunta: "${question}"\n\nResponda APENAS com a mensagem — sem introduções, prefácios nem aspas`,
+    `O usuário enviou: "${userMessage}"\n\nResponda naturalmente e volte a fazer esta pergunta: "${question}"\n\nResponda APENAS com a mensagem — sem aspas.`,
     ctx
   )
   return { isAnswer: false, value: "", naturalReply: reply }
 }
 
-/**
- * Tries to match a menu option via LLM when fuzzy matching fails.
- * If still no match: generates natural reply + re-shows menu.
- */
+// ── Menu LLM matching (fallback when fuzzy fails) ───────────────────────────
+
 async function llmMatchMenuOption(
   menuText: string,
   options: FlowMenuOption[],
@@ -484,7 +585,7 @@ async function llmMatchMenuOption(
 
   const classify = await callLLM(
     sys,
-    `O usuário está escolhendo uma opção de menu com a mensagem: "${userMessage}"\n\nOpções disponíveis:\n${optList}\n\nQual opção o usuário quis escolher? Responda SOMENTE com o id exato da opção (ex: "opt_abc123") ou a palavra "nenhuma" se não for possível identificar.`,
+    `O usuário escolhendo opção de menu: "${userMessage}"\n\nOpções:\n${optList}\n\nQual id? Responda SOMENTE com o id (ex: "opt_abc123") ou "nenhuma".`,
     ctx
   )
 
@@ -493,11 +594,10 @@ async function llmMatchMenuOption(
     if (matched) return { matched, naturalReply: "" }
   }
 
-  // Still no match: natural reply + re-show menu
   const formattedMenu = formatMenu(menuText, options, vars)
   const reply = await callLLM(
     sys,
-    `O usuário enviou: "${userMessage}" mas não escolheu uma opção clara do menu.\n\nResponda naturalmente a essa mensagem e, com simpatia, reapresente este menu:\n\n${formattedMenu}\n\nResponda APENAS com a mensagem — sem introduções, prefácios nem aspas`,
+    `O usuário enviou: "${userMessage}" mas não escolheu uma opção do menu.\n\nResponda naturalmente e reapresente:\n\n${formattedMenu}\n\nResponda APENAS com a mensagem.`,
     ctx
   )
   return {
@@ -506,7 +606,236 @@ async function llmMatchMenuOption(
   }
 }
 
-// ── Main export ───────────────────────────────────────────────────────────────
+// ── Tool param normalization (deterministic first, LLM fallback) ─────────────
+
+const TOOLS_NEEDING_DATE_PARAM: Record<string, { dateParam: string; format: "date" | "datetime" }> = {
+  consultarHorariosDisponiveis: { dateParam: "data",      format: "date" },
+  agendarCompromisso:           { dateParam: "data_hora",  format: "datetime" },
+}
+
+const TOOLS_NEEDING_LLM_NORMALIZATION: Record<string, string> = {
+  gerarLinkPagamento: "Converta 'valor' para numero decimal (ex: 'cinquenta reais' → '50.00', 'R$ 29,90' → '29.90'). Mantenha os outros iguais.",
+  consultarCatalogo:  "Extraia filtros: 'busca' (palavras-chave), 'categoria' (se mencionada), 'max_preco' (se mencionado). Mantenha ja estruturados.",
+}
+
+function normalizeDateParams(
+  toolName: string,
+  params: Record<string, string>,
+  flowVars: Record<string, string>
+): Record<string, string> | null {
+  const config = TOOLS_NEEDING_DATE_PARAM[toolName]
+  if (!config) return null
+
+  const normalized = { ...params }
+
+  if (toolName === "consultarHorariosDisponiveis") {
+    // Try to parse the 'data' param deterministically
+    const dateText = params.data || ""
+    if (!dateText) return null
+    const parsed = parseDateBR(dateText)
+    if (parsed) {
+      normalized.data = parsed.date
+      log.debug("flow", `date param parsed deterministically: "${dateText}" → ${parsed.date}`)
+      return normalized
+    }
+  }
+
+  if (toolName === "agendarCompromisso") {
+    // Combine date context from flow variables + time from params
+    const dataHora = params.data_hora || params.data || ""
+    const dataPreferida = flowVars.data_preferida || flowVars.data_consulta || flowVars.data || ""
+
+    // If we have a date from flow context, try to combine
+    let dateStr: string | null = null
+    let timeStr: string | null = null
+
+    // Parse the explicit param first
+    const paramParsed = parseDateBR(dataHora)
+    if (paramParsed) {
+      dateStr = paramParsed.date
+      timeStr = paramParsed.time
+    }
+
+    // If param only had time (or was just a number), get date from flow vars
+    if ((!dateStr || dateStr === `${nowBR().year}-${pad(nowBR().month + 1)}-${pad(nowBR().day)}`) && dataPreferida) {
+      const ctxParsed = parseDateBR(dataPreferida)
+      if (ctxParsed) {
+        dateStr = ctxParsed.date
+        // If context had time and param didn't, use context time
+        if (!timeStr && ctxParsed.time) timeStr = ctxParsed.time
+      }
+    }
+
+    // If we still just have a bare number like "14", treat as hour
+    if (!paramParsed && /^\d{1,2}$/.test(dataHora.trim())) {
+      const h = parseInt(dataHora.trim(), 10)
+      if (h >= 0 && h <= 23) {
+        timeStr = `${pad(h)}:00`
+      }
+    }
+
+    if (dateStr && timeStr) {
+      normalized.data_hora = `${dateStr}T${timeStr}:00-03:00`
+      // Remove duplicate 'data' param if we're using data_hora
+      if (normalized.data && normalized.data !== normalized.data_hora) {
+        delete normalized.data
+      }
+      log.debug("flow", `datetime param built: "${dataHora}" + context → ${normalized.data_hora}`)
+      return normalized
+    }
+  }
+
+  return null // Couldn't parse deterministically — fallback to LLM
+}
+
+async function normalizeToolParams(
+  toolName: string,
+  params: Record<string, string>,
+  ctx: LLMCtx,
+  flowVariables?: Record<string, string>
+): Promise<Record<string, string>> {
+  // 1. Try deterministic date parsing first
+  const dateNormalized = normalizeDateParams(toolName, params, flowVariables ?? {})
+  if (dateNormalized) return dateNormalized
+
+  // 2. Check if this tool needs LLM normalization
+  const instruction = TOOLS_NEEDING_LLM_NORMALIZATION[toolName]
+    ?? (TOOLS_NEEDING_DATE_PARAM[toolName]
+      ? `Converta parametros de data/hora para formato ${TOOLS_NEEDING_DATE_PARAM[toolName].format === "datetime" ? "ISO 8601 com -03:00" : "YYYY-MM-DD"}. Se apenas horario sem data, combine com contexto das variaveis do fluxo.`
+      : null)
+
+  if (!instruction || !ctx.apiKey) return params
+
+  const values = Object.values(params).join(" ")
+  if (!values.trim()) return params
+
+  const br = nowBR()
+  const today = `${br.year}-${pad(br.month + 1)}-${pad(br.day)}`
+  const dayOfWeek = ["domingo", "segunda-feira", "terca-feira", "quarta-feira", "quinta-feira", "sexta-feira", "sabado"][br.dow]
+
+  const varsContext = flowVariables && Object.keys(flowVariables).length > 0
+    ? `\nVariaveis do fluxo (contexto): ${JSON.stringify(flowVariables)}`
+    : ""
+
+  const prompt = `Hoje e ${today} (${dayOfWeek}), ${pad(br.hours)}:${pad(br.minutes)} (Brasilia).
+
+Tool: ${toolName}
+Parametros: ${JSON.stringify(params)}${varsContext}
+
+${instruction}
+
+Responda APENAS com JSON puro dos parametros corrigidos. Sem explicacao, sem markdown.`
+
+  try {
+    const result = await callLLM(
+      "Conversor de parametros. Responda SOMENTE com JSON valido.",
+      prompt,
+      { ...ctx, temperature: 0 }
+    )
+
+    const cleaned = result.replace(/```json?\s*/g, "").replace(/```/g, "").trim()
+    const parsed = JSON.parse(cleaned)
+    if (typeof parsed === "object" && parsed !== null) {
+      const normalized = { ...params }
+      for (const [k, v] of Object.entries(parsed)) {
+        if (typeof v === "string" || typeof v === "number") {
+          normalized[k] = String(v)
+        }
+      }
+      log.debug("flow", `params normalized via LLM for ${toolName}: ${JSON.stringify(normalized)}`)
+      return normalized
+    }
+  } catch {
+    log.warn("flow", `param normalization failed for ${toolName} (using raw)`)
+  }
+
+  return params
+}
+
+// ── Node handlers ───────────────────────────────────────────────────────────
+// Each handler returns the next nodeId or null (flow ended)
+
+type SendFn = (text: string) => Promise<void>
+
+async function handleMensagem(n: FlowNode, state: FlowState, graph: FlowGraph, send: SendFn, ctx: LLMCtx): Promise<string | null> {
+  if (n.data.text) {
+    const interpolated = interpolate(n.data.text, state.variables)
+    const toSend = n.data.useRawText
+      ? interpolated
+      : await naturalizeText(interpolated, "Reescreva com tom natural e conversacional. Mantenha TODAS as informações exatas. Responda APENAS com a mensagem — sem aspas", ctx)
+    await send(toSend)
+  }
+  return nextNode(graph, n.id)
+}
+
+async function handlePerguntaAberta(n: FlowNode, state: FlowState, send: SendFn, ctx: LLMCtx): Promise<void> {
+  if (n.data.text) {
+    const interpolated = interpolate(n.data.text, state.variables)
+    const toSend = n.data.useRawText
+      ? interpolated
+      : await naturalizeText(interpolated, "Reescreva esta pergunta de forma natural e amigável. Responda APENAS com a pergunta — sem aspas", ctx)
+    await send(toSend)
+  }
+  state.waitingFor = "pergunta_aberta"
+}
+
+async function handleMenu(n: FlowNode, state: FlowState, send: SendFn, ctx: LLMCtx): Promise<void> {
+  if (n.data.text && n.data.options?.length) {
+    const menuFormatted = formatMenu(n.data.text, n.data.options, state.variables)
+    const toSend = n.data.useRawText
+      ? menuFormatted
+      : await naturalizeText(menuFormatted, "Reescreva o texto de abertura com tom natural. A lista numerada deve ser EXATAMENTE a mesma. Responda APENAS com o menu — sem aspas", ctx)
+    await send(toSend)
+  }
+  state.waitingFor = "menu"
+}
+
+async function handleInputValidado(n: FlowNode, state: FlowState, send: SendFn, ctx: LLMCtx): Promise<void> {
+  if (n.data.text) {
+    const interpolated = interpolate(n.data.text, state.variables)
+    const toSend = n.data.useRawText
+      ? interpolated
+      : await naturalizeText(interpolated, "Reescreva esta pergunta de forma natural e amigável. Responda APENAS com a pergunta — sem aspas", ctx)
+    await send(toSend)
+  }
+  state.waitingFor         = "input_validado"
+  state.validationAttempts = 0
+}
+
+async function handleBotao(
+  n: FlowNode, state: FlowState, send: SendFn, ctx: LLMCtx,
+  instanceName: string, remoteJid: string, instanceToken: string | undefined
+): Promise<void> {
+  const title = interpolate(n.data.buttonTitle ?? "Escolha uma opção", state.variables)
+  const description = interpolate(n.data.buttonDescription ?? "", state.variables)
+  const footer = interpolate(n.data.buttonFooter ?? "", state.variables)
+  const buttons = (n.data.buttons ?? []).map((b) => ({
+    ...b,
+    displayText: interpolate(b.displayText, state.variables),
+    url: b.url ? interpolate(b.url, state.variables) : undefined,
+    copyCode: b.copyCode ? interpolate(b.copyCode, state.variables) : undefined,
+    phoneNumber: b.phoneNumber ? interpolate(b.phoneNumber, state.variables) : undefined,
+  }))
+
+  const phone = remoteJid.split("@")[0]
+  const ok = await sendButton(instanceName, phone, title, description, footer, buttons, instanceToken)
+
+  if (!ok) {
+    // Fallback to text menu if button API fails
+    const fallback = `*${title}*\n${description}\n\n` +
+      buttons.filter((b) => b.type === "reply").map((b, i) => `${i + 1}. ${b.displayText}`).join("\n") +
+      (footer ? `\n\n_${footer}_` : "")
+    await send(fallback)
+  }
+
+  const mode = n.data.buttonMode ?? "reply"
+  if (mode === "reply") {
+    state.waitingFor = "botao"
+  }
+  // cta and pix modes don't wait — flow continues
+}
+
+// ── Main export ─────────────────────────────────────────────────────────────
 
 export interface ExecuteFlowOpts {
   agentId:           string
@@ -518,150 +847,142 @@ export interface ExecuteFlowOpts {
   db:                pg.Pool
   agentContext:      AgentContext
   tools:             Record<string, any>
-  // LLM config for conversational voice
   openaiApiKey:      string
   agentModel:        string
   agentTemperature:  number
   agentSystemPrompt: string
 }
 
-/**
- * Try to handle the incoming message using the hybrid flow executor.
- *
- * Returns `string[]` → flow handled it, array contains all messages sent to user.
- * Returns `null`     → flow not applicable (no FlowGraph / legacy format), use LLM.
- */
 export async function executeFlow(opts: ExecuteFlowOpts): Promise<string[] | null> {
   const { agentId, instanceName, instanceToken, remoteJid, userMessage, redis, db, agentContext } = opts
-  const TAG = `[flow][${remoteJid.split("@")[0]}]`
+  const p = remoteJid.split("@")[0]
 
-  // ── Load active flow graph ─────────────────────────────────────────────────
+  // ── Load active flow graph ─────────────────────────────────────────────
 
-  // Load flow via agents.flow_id → flows table
-  const agentResult = await db.query(
-    "SELECT flow_id FROM agents WHERE id = $1",
-    [agentId]
-  )
-  const agentRow = agentResult.rows[0] ?? null
-
+  const agentRow = (await db.query("SELECT flow_id FROM agents WHERE id = $1", [agentId])).rows[0]
   if (!agentRow?.flow_id) {
-    console.log(`${TAG} no flow_id set on agent`)
+    log.flow("flow", `[${p}] no flow_id set on agent`)
     return null
   }
 
-  const flowResult = await db.query(
-    "SELECT id, flow_data FROM flows WHERE id = $1",
-    [agentRow.flow_id]
-  )
-  const flowRow = flowResult.rows[0] ?? null
-
+  const flowRow = (await db.query("SELECT id, flow_data FROM flows WHERE id = $1", [agentRow.flow_id])).rows[0]
   if (!flowRow?.flow_data) {
-    console.log(`${TAG} no active flow`)
+    log.flow("flow", `[${p}] no active flow`)
     return null
   }
 
   const raw = flowRow.flow_data as Record<string, unknown>
-
   if (!raw.nodes || !raw.edges || !raw.startNodeId) {
-    console.log(`${TAG} legacy flow format → LLM path`)
+    log.flow("flow", `[${p}] legacy flow format → LLM path`)
     return null
   }
 
   const graph  = raw as unknown as FlowGraph
   const flowId = flowRow.id as string
 
-  // ── LLM context ───────────────────────────────────────────────────────────
+  // ── Context ────────────────────────────────────────────────────────────
 
   const llmCtx: LLMCtx = {
-    apiKey:      opts.openaiApiKey,
-    model:       opts.agentModel,
-    temperature: opts.agentTemperature,
-    systemBase:  opts.agentSystemPrompt,
+    apiKey: opts.openaiApiKey, model: opts.agentModel,
+    temperature: opts.agentTemperature, systemBase: opts.agentSystemPrompt,
   }
 
-  // ── Send helpers ──────────────────────────────────────────────────────────
-
   const sentMessages: string[] = []
-
-  async function sendRaw(text: string): Promise<void> {
+  const send: SendFn = async (text) => {
     await sendWithFragmentation(instanceName, remoteJid, text, instanceToken)
     sentMessages.push(text)
   }
 
-  // ── Load or init state ────────────────────────────────────────────────────
+  // ── Load or init state ─────────────────────────────────────────────────
 
   let state = await loadState(redis, agentId, remoteJid)
 
   if (state && (state.agentFlowId !== flowId || state.flowVersion !== graph.version)) {
-    console.log(`${TAG} state stale (version changed), restarting flow`)
+    log.flow("flow", `[${p}] state stale (version changed), restarting`)
     await clearState(redis, agentId, remoteJid)
     state = null
   }
 
-  if (!state) {
-    state = {
-      agentFlowId:   flowId,
-      flowVersion:   graph.version,
-      currentNodeId: graph.startNodeId,
-      waitingFor:    null,
-      variables:     {},
-      stepCount:     0,
-      updatedAt:     Date.now(),
-    }
-    console.log(`${TAG} new flow state, starting at "${graph.startNodeId}"`)
+  // ── Handle user commands: recomeçar / voltar ───────────────────────────
+
+  if (state && isRestartCommand(userMessage)) {
+    log.flow("flow", `[${p}] user requested restart`)
+    await clearState(redis, agentId, remoteJid)
+    state = null
+    await send("Certo! Vamos recomeçar.")
   }
 
-  // ── Process response to previous waiting node ─────────────────────────────
+  if (state && isBackCommand(userMessage) && state.previousNodeId) {
+    const prevN = findNode(graph, state.previousNodeId)
+    if (prevN && (prevN.type === "pergunta_aberta" || prevN.type === "menu" || prevN.type === "input_validado")) {
+      log.flow("flow", `[${p}] user going back to "${state.previousNodeId}"`)
+      state.currentNodeId = state.previousNodeId
+      state.waitingFor    = null
+      state.validationAttempts = 0
+      // Re-execute from previous node — will send the question again
+    } else {
+      await send("Não é possível voltar neste ponto.")
+      state.updatedAt = Date.now()
+      await saveState(redis, agentId, remoteJid, state)
+      return sentMessages
+    }
+  }
 
-  if (state.waitingFor === "pergunta_aberta") {
-    const n = node(graph, state.currentNodeId)
+  if (!state) {
+    state = {
+      agentFlowId: flowId, flowVersion: graph.version,
+      currentNodeId: graph.startNodeId, waitingFor: null,
+      variables: {}, stepCount: 0, updatedAt: Date.now(),
+    }
+    log.flow("flow", `[${p}] new flow state, starting at "${graph.startNodeId}"`)
+  }
+
+  // ── Process response to previous waiting node ─────────────────────────
+
+  if (state.waitingFor === "pergunta_aberta" && !isBackCommand(userMessage)) {
+    const n = findNode(graph, state.currentNodeId)
     if (n?.type === "pergunta_aberta") {
       if (n.data.variable && n.data.text) {
-        // LLM validates: is user actually answering?
         const questionText = interpolate(n.data.text, state.variables)
         const result = await validatePerguntaResponse(questionText, userMessage, llmCtx)
 
         if (!result.isAnswer) {
-          console.log(`${TAG} pergunta_aberta: off-topic response, re-asking`)
-          if (result.naturalReply) await sendRaw(result.naturalReply)
+          log.flow("flow", `[${p}] pergunta_aberta: off-topic, re-asking`)
+          if (result.naturalReply) await send(result.naturalReply)
           state.updatedAt = Date.now()
           await saveState(redis, agentId, remoteJid, state)
           return sentMessages
         }
 
-        // If question is about phone and user says "use this number" → substitute JID phone
         let capturedValue = result.value
-        const questionLower = questionText.toLowerCase()
-        const isPhoneQuestion = /telefone|celular|whatsapp|número|numero|fone|contato/.test(questionLower)
-        if (isPhoneQuestion && await detectUsarTelefoneContato(result.value, llmCtx)) {
+        const isPhoneQ = /telefone|celular|whatsapp|número|numero|fone|contato/i.test(questionText)
+        if (isPhoneQ && await detectUsarTelefoneContato(capturedValue, llmCtx)) {
           capturedValue = agentContext.telefone
-          console.log(`${TAG} pergunta_aberta: "usar contato" detected → capturing phone from JID: ${capturedValue}`)
+          log.flow("flow", `[${p}] "usar contato" → ${capturedValue}`)
         }
 
         state.variables[n.data.variable] = capturedValue
-        console.log(`${TAG} captured "${n.data.variable}" = "${capturedValue.slice(0, 60)}"`)
-
+        log.flow("flow", `[${p}] captured "${n.data.variable}" = "${capturedValue.slice(0, 60)}"`)
       } else if (n.data.variable) {
-        // No question text to validate against — capture raw
         state.variables[n.data.variable] = userMessage.trim()
-        console.log(`${TAG} captured "${n.data.variable}" = "${userMessage.trim().slice(0, 60)}"`)
+        log.flow("flow", `[${p}] captured "${n.data.variable}" = "${userMessage.trim().slice(0, 60)}"`)
       }
     }
+    state.previousNodeId = state.currentNodeId
     const nxt = nextNode(graph, state.currentNodeId)
     if (!nxt) { await clearState(redis, agentId, remoteJid); return sentMessages }
     state.currentNodeId = nxt
     state.waitingFor    = null
 
-  } else if (state.waitingFor === "input_validado") {
-    const n = node(graph, state.currentNodeId)
+  } else if (state.waitingFor === "input_validado" && !isBackCommand(userMessage)) {
+    const n = findNode(graph, state.currentNodeId)
     if (n?.type === "input_validado") {
       const vType = n.data.validationType
 
-      // If asking for phone and user says "use this number" → capture JID phone directly
       let captureValue = userMessage.trim()
       if (vType === "telefone" && await detectUsarTelefoneContato(userMessage, llmCtx)) {
         captureValue = agentContext.telefone
-        console.log(`${TAG} input_validado: "usar contato" detected → capturing phone from JID: ${captureValue}`)
+        log.flow("flow", `[${p}] input_validado: "usar contato" → ${captureValue}`)
       }
 
       const isValid = !vType || validateInput(captureValue, vType)
@@ -669,8 +990,9 @@ export async function executeFlow(opts: ExecuteFlowOpts): Promise<string[] | nul
       if (isValid) {
         if (n.data.variable) {
           state.variables[n.data.variable] = captureValue
-          console.log(`${TAG} input_validado captured "${n.data.variable}" = "${captureValue.slice(0, 60)}"`)
+          log.flow("flow", `[${p}] input_validado captured "${n.data.variable}" = "${captureValue.slice(0, 60)}"`)
         }
+        state.previousNodeId = state.currentNodeId
         const nxt = nextNode(graph, state.currentNodeId, "valido") ?? nextNode(graph, state.currentNodeId)
         if (!nxt) { await clearState(redis, agentId, remoteJid); return sentMessages }
         state.currentNodeId       = nxt
@@ -682,22 +1004,23 @@ export async function executeFlow(opts: ExecuteFlowOpts): Promise<string[] | nul
         state.validationAttempts  = attempts
 
         if (attempts >= maxAttempts) {
-          console.log(`${TAG} input_validado max attempts reached → max_attempts handle`)
+          log.flow("flow", `[${p}] input_validado max attempts → max_attempts`)
+          state.previousNodeId = state.currentNodeId
           const nxt = nextNode(graph, state.currentNodeId, "max_attempts") ?? nextNode(graph, state.currentNodeId)
           if (!nxt) { await clearState(redis, agentId, remoteJid); return sentMessages }
           state.currentNodeId       = nxt
           state.waitingFor          = null
           state.validationAttempts  = 0
         } else {
-          console.log(`${TAG} input_validado invalid (attempt ${attempts}/${maxAttempts}), re-asking`)
-          const errMsg  = n.data.errorMessage || defaultErrorMessage(vType)
+          log.flow("flow", `[${p}] input_validado invalid (${attempts}/${maxAttempts})`)
+          const errMsg   = n.data.errorMessage || defaultErrorMessage(vType)
           const question = n.data.text ? interpolate(n.data.text, state.variables) : ""
-          const reply   = await callLLM(
+          const reply = await callLLM(
             buildFlowSystemPrompt(llmCtx.systemBase),
-            `O usuário enviou "${userMessage}" como resposta, mas o formato está incorreto. Informe o erro: "${errMsg}"${question ? ` e refaça a pergunta: "${question}"` : ""}. Responda APENAS com a mensagem — sem introduções, prefácios nem aspas`,
+            `O usuário enviou "${userMessage}" mas o formato está incorreto. Informe: "${errMsg}"${question ? ` e refaça: "${question}"` : ""}. Responda APENAS com a mensagem.`,
             llmCtx
           )
-          await sendRaw(reply || `${errMsg}${question ? `\n\n${question}` : ""}`)
+          await send(reply || `${errMsg}${question ? `\n\n${question}` : ""}`)
           state.updatedAt = Date.now()
           await saveState(redis, agentId, remoteJid, state)
           return sentMessages
@@ -705,135 +1028,130 @@ export async function executeFlow(opts: ExecuteFlowOpts): Promise<string[] | nul
       }
     }
 
-  } else if (state.waitingFor === "menu") {
-    const n = node(graph, state.currentNodeId)
+  } else if (state.waitingFor === "menu" && !isBackCommand(userMessage)) {
+    const n = findNode(graph, state.currentNodeId)
     if (n?.type === "menu" && n.data.options?.length) {
-      // 1. Fast fuzzy match
       let matched = matchOption(userMessage, n.data.options)
 
       if (!matched) {
-        // 2. LLM match attempt
-        const result = await llmMatchMenuOption(
-          n.data.text ?? "",
-          n.data.options,
-          userMessage,
-          state.variables,
-          llmCtx
-        )
-
+        const result = await llmMatchMenuOption(n.data.text ?? "", n.data.options, userMessage, state.variables, llmCtx)
         if (!result.matched) {
-          console.log(`${TAG} menu: no match found, re-presenting options`)
-          if (result.naturalReply) await sendRaw(result.naturalReply)
+          log.flow("flow", `[${p}] menu: no match, re-presenting`)
+          if (result.naturalReply) await send(result.naturalReply)
           state.updatedAt = Date.now()
           await saveState(redis, agentId, remoteJid, state)
           return sentMessages
         }
-
         matched = result.matched
       }
 
-      console.log(`${TAG} menu matched option "${matched.label}" (${matched.id})`)
+      log.flow("flow", `[${p}] menu matched "${matched.label}" (${matched.id})`)
+      state.previousNodeId = state.currentNodeId
       const nxt = nextNode(graph, state.currentNodeId, matched.id)
       if (!nxt) { await clearState(redis, agentId, remoteJid); return sentMessages }
       state.currentNodeId = nxt
       state.waitingFor    = null
     }
-  }
-  // else: waitingFor === null → first message or freshly advanced state
 
-  // ── Execute chain of nodes until we need user input ───────────────────────
+  } else if (state.waitingFor === "botao" && !isBackCommand(userMessage)) {
+    const n = findNode(graph, state.currentNodeId)
+    if (n?.type === "botao" && n.data.buttons?.length) {
+      const replyButtons = n.data.buttons.filter((b) => b.type === "reply")
+
+      // Try matching by button id, displayText, or number
+      let matched: typeof replyButtons[0] | null = null
+      const input = userMessage.trim().toLowerCase()
+
+      // Match by number
+      const num = parseInt(input, 10)
+      if (!isNaN(num) && num >= 1 && num <= replyButtons.length) {
+        matched = replyButtons[num - 1]
+      }
+
+      // Match by displayText
+      if (!matched) {
+        matched = replyButtons.find((b) => b.displayText.toLowerCase() === input) ?? null
+      }
+
+      // Match by substring
+      if (!matched) {
+        matched = replyButtons.find((b) =>
+          input.includes(b.displayText.toLowerCase()) || b.displayText.toLowerCase().includes(input)
+        ) ?? null
+      }
+
+      // Match by id (WhatsApp sends button id when clicked)
+      if (!matched) {
+        matched = replyButtons.find((b) => b.id === userMessage.trim()) ?? null
+      }
+
+      if (!matched) {
+        log.flow("flow", `[${p}] botao: no match, re-sending`)
+        await send("Por favor, escolha uma das opções acima.")
+        state.updatedAt = Date.now()
+        await saveState(redis, agentId, remoteJid, state)
+        return sentMessages
+      }
+
+      log.flow("flow", `[${p}] botao matched "${matched.displayText}" (${matched.id})`)
+      state.previousNodeId = state.currentNodeId
+      const nxt = nextNode(graph, state.currentNodeId, matched.id)
+      if (!nxt) { await clearState(redis, agentId, remoteJid); return sentMessages }
+      state.currentNodeId = nxt
+      state.waitingFor = null
+    }
+  }
+
+  // ── Execute chain of nodes ─────────────────────────────────────────────
 
   let chainSteps = 0
   while (state.waitingFor === null) {
     if (++chainSteps > MAX_CHAIN_STEPS) {
-      console.warn(`${TAG} chain exceeded ${MAX_CHAIN_STEPS} steps — aborting`)
+      log.warn("flow", `[${p}] chain exceeded ${MAX_CHAIN_STEPS} steps — aborting`)
       await clearState(redis, agentId, remoteJid)
       return sentMessages
     }
 
-    const n = node(graph, state.currentNodeId)
+    const n = findNode(graph, state.currentNodeId)
     if (!n) {
-      console.warn(`${TAG} node "${state.currentNodeId}" not found`)
+      log.warn("flow", `[${p}] node "${state.currentNodeId}" not found`)
       await clearState(redis, agentId, remoteJid)
       return sentMessages
     }
 
     state.stepCount++
-    console.log(`${TAG} step ${state.stepCount}: node "${n.id}" (${n.type})`)
+    log.flow("flow", `[${p}] step ${state.stepCount}: node "${n.id}" (${n.type})`)
 
     switch (n.type) {
 
       case "inicio": {
         const nxt = nextNode(graph, n.id)
         if (!nxt) { await clearState(redis, agentId, remoteJid); return sentMessages }
+        state.previousNodeId = state.currentNodeId
         state.currentNodeId = nxt
         break
       }
 
       case "mensagem": {
-        if (n.data.text) {
-          const interpolated = interpolate(n.data.text, state.variables)
-          const toSend = n.data.useRawText
-            ? interpolated
-            : await naturalizeText(
-                interpolated,
-                "Reescreva esta mensagem com tom natural e conversacional, como um atendente humano escreveria. Mantenha TODAS as informações exatas (links, valores, telefones, nomes). Responda APENAS com a mensagem — sem introduções, prefácios nem aspas",
-                llmCtx
-              )
-          await sendRaw(toSend)
-        }
-        const nxt = nextNode(graph, n.id)
+        const nxt = await handleMensagem(n, state, graph, send, llmCtx)
         if (!nxt) { await clearState(redis, agentId, remoteJid); return sentMessages }
+        state.previousNodeId = state.currentNodeId
         state.currentNodeId = nxt
         break
       }
 
       case "pergunta_aberta": {
-        if (n.data.text) {
-          const interpolated = interpolate(n.data.text, state.variables)
-          const toSend = n.data.useRawText
-            ? interpolated
-            : await naturalizeText(
-                interpolated,
-                "Reescreva esta pergunta de forma natural e amigável, como um atendente humano faria. Responda APENAS com a pergunta — sem introduções, prefácios nem aspas",
-                llmCtx
-              )
-          await sendRaw(toSend)
-        }
-        state.waitingFor = "pergunta_aberta"
+        await handlePerguntaAberta(n, state, send, llmCtx)
         break
       }
 
       case "menu": {
-        if (n.data.text && n.data.options?.length) {
-          const menuFormatted = formatMenu(n.data.text, n.data.options, state.variables)
-          const toSend = n.data.useRawText
-            ? menuFormatted
-            : await naturalizeText(
-                menuFormatted,
-                "Reescreva o texto de abertura deste menu com tom natural e amigável. A lista numerada de opções deve ser mantida EXATAMENTE como está (mesmos números e textos). Responda APENAS com o menu completo — sem introduções nem aspas",
-                llmCtx
-              )
-          await sendRaw(toSend)
-        }
-        state.waitingFor = "menu"
+        await handleMenu(n, state, send, llmCtx)
         break
       }
 
       case "input_validado": {
-        if (n.data.text) {
-          const interpolated = interpolate(n.data.text, state.variables)
-          const toSend = n.data.useRawText
-            ? interpolated
-            : await naturalizeText(
-                interpolated,
-                "Reescreva esta pergunta de forma natural e amigável, como um atendente humano faria. Responda APENAS com a pergunta — sem introduções, prefácios nem aspas",
-                llmCtx
-              )
-          await sendRaw(toSend)
-        }
-        state.waitingFor         = "input_validado"
-        state.validationAttempts = 0
+        await handleInputValidado(n, state, send, llmCtx)
         break
       }
 
@@ -841,10 +1159,11 @@ export async function executeFlow(opts: ExecuteFlowOpts): Promise<string[] | nul
         if (n.data.variable && n.data.setValue !== undefined) {
           const val = interpolate(n.data.setValue, state.variables)
           state.variables[n.data.variable] = val
-          console.log(`${TAG} definir_variavel "${n.data.variable}" = "${val}"`)
+          log.flow("flow", `[${p}] definir_variavel "${n.data.variable}" = "${val}"`)
         }
         const nxt = nextNode(graph, n.id)
         if (!nxt) { await clearState(redis, agentId, remoteJid); return sentMessages }
+        state.previousNodeId = state.currentNodeId
         state.currentNodeId = nxt
         break
       }
@@ -854,18 +1173,18 @@ export async function executeFlow(opts: ExecuteFlowOpts): Promise<string[] | nul
         if (n.data.variable && n.data.cases?.length) {
           const val   = (state.variables[n.data.variable] ?? "").trim().toLowerCase()
           const match = n.data.cases.find((c) =>
-            c.value.trim().toLowerCase() === val ||
-            val.includes(c.value.trim().toLowerCase())
+            c.value.trim().toLowerCase() === val || val.includes(c.value.trim().toLowerCase())
           )
           if (match) {
             handle = match.id
-            console.log(`${TAG} switch "${n.data.variable}" matched case "${match.value}"`)
+            log.flow("flow", `[${p}] switch "${n.data.variable}" → "${match.value}"`)
           } else {
-            console.log(`${TAG} switch "${n.data.variable}" = "${val}" → default`)
+            log.flow("flow", `[${p}] switch "${n.data.variable}" = "${val}" → default`)
           }
         }
         const nxt = nextNode(graph, n.id, handle) ?? nextNode(graph, n.id, "default") ?? nextNode(graph, n.id)
         if (!nxt) { await clearState(redis, agentId, remoteJid); return sentMessages }
+        state.previousNodeId = state.currentNodeId
         state.currentNodeId = nxt
         break
       }
@@ -878,17 +1197,17 @@ export async function executeFlow(opts: ExecuteFlowOpts): Promise<string[] | nul
             await db.query(
               `INSERT INTO customer_data (agent_id, remote_jid, chave, valor)
                VALUES ($1, $2, $3, $4)
-               ON CONFLICT (agent_id, remote_jid, chave)
-               DO UPDATE SET valor = $4`,
+               ON CONFLICT (agent_id, remote_jid, chave) DO UPDATE SET valor = $4`,
               [agentId, remoteJid, n.data.tag, tagVal]
             )
-            console.log(`${TAG} nota_interna saved "${n.data.tag}" = "${tagVal}"`)
-          } catch (e) {
-            console.warn(`${TAG} nota_interna save failed (non-fatal):`, e)
+            log.flow("flow", `[${p}] nota_interna "${n.data.tag}" = "${tagVal}"`)
+          } catch {
+            log.warn("flow", `[${p}] nota_interna save failed`)
           }
         }
         const nxt = nextNode(graph, n.id)
         if (!nxt) { await clearState(redis, agentId, remoteJid); return sentMessages }
+        state.previousNodeId = state.currentNodeId
         state.currentNodeId = nxt
         break
       }
@@ -899,11 +1218,12 @@ export async function executeFlow(opts: ExecuteFlowOpts): Promise<string[] | nul
           result = n.data.condition.useAiEval
             ? await aiEvalCondition(n.data.condition, state.variables, llmCtx)
             : evalCondition(n.data.condition, state.variables)
-          console.log(`${TAG} condition {${n.data.condition.variable}} ${n.data.condition.operator} "${n.data.condition.value}" [ai:${!!n.data.condition.useAiEval}] → ${result}`)
+          log.flow("flow", `[${p}] condition {${n.data.condition.variable}} ${n.data.condition.operator} "${n.data.condition.value}" → ${result}`)
         }
         const handle = result ? "true" : "false"
         const nxt    = nextNode(graph, n.id, handle) ?? nextNode(graph, n.id)
         if (!nxt) { await clearState(redis, agentId, remoteJid); return sentMessages }
+        state.previousNodeId = state.currentNodeId
         state.currentNodeId = nxt
         break
       }
@@ -917,34 +1237,45 @@ export async function executeFlow(opts: ExecuteFlowOpts): Promise<string[] | nul
             for (const [k, v] of Object.entries(rawParams)) {
               interpolated[k] = interpolate(v, state.variables)
             }
-            const params = await normalizeToolParams(n.data.tool, interpolated, llmCtx)
+            const params = await normalizeToolParams(n.data.tool, interpolated, llmCtx, state.variables)
+            log.debug("flow", `[${p}] acao "${n.data.tool}" params: ${JSON.stringify(params)}`)
             const result = await opts.tools[n.data.tool].execute(params)
             acaoIsError = result?.sucesso === false
             if (acaoIsError) {
-              console.warn(`${TAG} acao "${n.data.tool}" returned error: ${result.erro ?? JSON.stringify(result)}`)
-              // Salva mensagem de erro na variável para uso nos nós seguintes
+              log.warn("flow", `[${p}] acao "${n.data.tool}" error: ${result.erro ?? JSON.stringify(result)}`)
               if (n.data.resultVariable && result?.erro) {
                 state.variables[n.data.resultVariable] = result.erro
               }
             } else {
-              console.log(`${TAG} acao "${n.data.tool}" executed successfully`)
+              log.flow("flow", `[${p}] acao "${n.data.tool}" OK`)
               if (n.data.resultVariable && result) {
                 state.variables[n.data.resultVariable] = formatToolResult(result, n.data.displayFields)
               }
             }
           } catch (e) {
-            console.warn(`${TAG} acao "${n.data.tool}" threw exception (non-fatal):`, e)
+            log.warn("flow", `[${p}] acao "${n.data.tool}" threw exception`)
             acaoIsError = true
           }
         } else if (n.data.tool) {
-          console.warn(`${TAG} acao tool "${n.data.tool}" not loaded`)
+          log.warn("flow", `[${p}] acao tool "${n.data.tool}" not loaded`)
         }
-        // Roteia por handle success/error se onError ativo, caso contrário saída padrão
         const acaoHandle = n.data.onError ? (acaoIsError ? "error" : "success") : undefined
         const nxt = acaoHandle
           ? (nextNode(graph, n.id, acaoHandle) ?? nextNode(graph, n.id))
           : nextNode(graph, n.id)
         if (!nxt) { await clearState(redis, agentId, remoteJid); return sentMessages }
+        state.previousNodeId = state.currentNodeId
+        state.currentNodeId = nxt
+        break
+      }
+
+      case "botao": {
+        await handleBotao(n, state, send, llmCtx, instanceName, remoteJid, instanceToken)
+        if (state.waitingFor === "botao") break // waiting for reply
+        // cta/pix mode: advance
+        const nxt = nextNode(graph, n.id)
+        if (!nxt) { await clearState(redis, agentId, remoteJid); return sentMessages }
+        state.previousNodeId = state.currentNodeId
         state.currentNodeId = nxt
         break
       }
@@ -954,45 +1285,39 @@ export async function executeFlow(opts: ExecuteFlowOpts): Promise<string[] | nul
           const interpolated = interpolate(n.data.text, state.variables)
           const toSend = n.data.useRawText
             ? interpolated
-            : await naturalizeText(
-                interpolated,
-                "Reescreva esta mensagem de encerramento de forma natural e calorosa, como um atendente humano escreveria. Responda APENAS com a mensagem — sem introduções, prefácios nem aspas",
-                llmCtx
-              )
-          await sendRaw(toSend)
+            : await naturalizeText(interpolated, "Reescreva esta mensagem de encerramento de forma natural e calorosa. Responda APENAS com a mensagem — sem aspas", llmCtx)
+          await send(toSend)
         }
 
         if (n.data.deactivateContact) {
           try {
-            const phone = remoteJid.split("@")[0]
             await db.query(
               `UPDATE whatsapp_contacts SET status = 'ignored', updated_at = now()
                WHERE instance_id = $1 AND phone = $2`,
-              [opts.agentContext.instance_id, phone]
+              [agentContext.instance_id, p]
             )
-            console.log(`${TAG} contact deactivated (ignored)`)
-          } catch (e) {
-            console.warn(`${TAG} failed to deactivate contact (non-fatal):`, e)
+            log.flow("flow", `[${p}] contact deactivated`)
+          } catch {
+            log.warn("flow", `[${p}] deactivate contact failed`)
           }
         }
 
         await clearState(redis, agentId, remoteJid)
-        console.log(`${TAG} flow ended at encerrar`)
+        log.flow("flow", `[${p}] flow ended`)
         return sentMessages
       }
 
       default: {
-        console.warn(`${TAG} unknown node type "${(n as FlowNode).type}" — stopping`)
+        log.warn("flow", `[${p}] unknown node type "${(n as FlowNode).type}" — stopping`)
         await clearState(redis, agentId, remoteJid)
         return sentMessages
       }
     }
   }
 
-  // Save updated state
   state.updatedAt = Date.now()
   await saveState(redis, agentId, remoteJid, state)
-  console.log(`${TAG} state saved (waiting: ${state.waitingFor}, node: ${state.currentNodeId})`)
+  log.flow("flow", `[${p}] state saved (waiting: ${state.waitingFor}, node: ${state.currentNodeId})`)
 
   return sentMessages
 }

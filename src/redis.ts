@@ -1,6 +1,7 @@
 // src/redis.ts — Redis client for conversation context
 import Redis from "ioredis"
 import { env } from "./env.js"
+import { log } from "./logger.js"
 
 let redis: Redis | null = null
 
@@ -14,7 +15,7 @@ export function getRedis(): Redis | null {
       retryStrategy: (times) => (times > 5 ? null : Math.min(times * 200, 2000)),
     })
     redis.connect().catch((e) => {
-      console.warn("[redis] connection failed:", e.message)
+      log.warn("redis", "connection failed")
       redis = null
     })
     return redis

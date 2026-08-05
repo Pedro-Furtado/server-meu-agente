@@ -224,7 +224,7 @@ async function ensureDatabase(url: string): Promise<void> {
     )
     if (res.rowCount === 0) {
       await client.query(`CREATE DATABASE "${targetDb}"`)
-      console.log(`[migrate] database "${targetDb}" created`)
+      console.log(`[migrate] ✔ database "${targetDb}" created`)
     }
   } catch (e) {
     // Might fail if user doesn't have CREATE DB permission — non-fatal
@@ -262,7 +262,7 @@ export async function runMigrations(databaseUrl: string): Promise<void> {
         }
       }
     }
-    console.log(`[migrate] done — ${ok}/${MIGRATIONS.length} executed`)
+    console.log(`[migrate] ✔ done — ${ok}/${MIGRATIONS.length} executed`)
   } finally {
     client.release()
     await pool.end()

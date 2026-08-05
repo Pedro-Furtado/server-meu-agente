@@ -10,6 +10,7 @@ import { buildSystemPrompt } from "./prompts.js"
 import { loadToolsForAgent } from "./tools/loader.js"
 import { flowToScript, type FlowData } from "./flow.js"
 import { executeFlow } from "./flow-executor.js"
+import { log } from "./logger.js"
 import type { ParsedMessage } from "./evolution.js"
 import type { AgentContext } from "./tools/types.js"
 
@@ -34,11 +35,13 @@ interface Agent {
 // -- Main export --------------------------------------------------------------
 
 export async function processMessage(msg: ParsedMessage): Promise<void> {
-  const TAG = `[processor][${msg.remoteJid.split("@")[0]}]`
   const phone = msg.remoteJid.split("@")[0]
+  const S = "processor" // scope
 
   const mediaType = msg.audioBase64 ? "audio" : msg.imageBase64 ? "imagem" : "texto"
-  console.log(`${TAG} iniciando — instancia: ${msg.instanceName}, tipo: ${mediaType}`)
+
+  // Log incoming message
+  log.msgIn(msg.remoteJid, msg.text || `[${mediaType}]`, mediaType as "texto" | "audio" | "imagem")
 
   // 1. Find active agent + instance token
   const agent = await queryOne<Agent>(
@@ -54,23 +57,23 @@ export async function processMessage(msg: ParsedMessage): Promise<void> {
   )
 
   if (!agent) {
-    console.warn(`${TAG} no active agent for instance "${msg.instanceName}"`)
+    log.warn(S, `no active agent for instance "${msg.instanceName}"`)
     await saveContactAndMessage(msg, null, phone)
     return
   }
-  console.log(`${TAG} agent: "${agent.name}" (id: ${agent.id})`)
+  log.info(S, `agent: "${agent.name}" | model: ${agent.model ?? "gpt-4o-mini"} | type: ${agent.agent_type ?? "autonomo"}`)
 
   // 2. Upsert whatsapp_contacts + check permission
   const autoActivate = agent.auto_activate_contacts ?? true
   const contact = await upsertContact(agent.instance_id!, msg.remoteJid, phone, msg.pushName, autoActivate)
 
   if (contact.status === "ignored") {
-    console.log(`${TAG} contact ignored: ${phone}`)
+    log.debug(S, `contact ${phone} ignored`)
     return
   }
 
   if (contact.status === "pending") {
-    console.log(`${TAG} contact pending approval: ${phone}`)
+    log.debug(S, `contact ${phone} pending approval`)
     return
   }
 
@@ -81,11 +84,11 @@ export async function processMessage(msg: ParsedMessage): Promise<void> {
   if (msg.audioBase64) {
     const { openaiApiKey: audioKey } = await getPlatformConfig()
     const key = audioKey ?? env.OPENAI_API_KEY ?? ""
-    if (!key) { console.warn(`${TAG} no OpenAI key for transcription`); return }
+    if (!key) { log.warn(S, "no OpenAI key for transcription"); return }
     const transcription = await transcribeAudio(msg.audioBase64, key)
-    if (!transcription) { console.warn(`${TAG} audio transcription failed`); return }
+    if (!transcription) { log.warn(S, "audio transcription failed"); return }
     finalText = transcription
-    console.log(`${TAG} audio transcribed: "${transcription.slice(0, 80)}"`)
+    log.info(S, `audio transcribed: "${transcription.slice(0, 80)}"`)
   }
 
   if (msg.imageBase64) {
@@ -103,7 +106,7 @@ export async function processMessage(msg: ParsedMessage): Promise<void> {
   if (redis) {
     ctxMsgs = await loadContext(redis, redisKey, resetAt)
     history = ctxMsgs.map(({ role, content }) => ({ role, content }))
-    console.log(`${TAG} Redis history: ${history.length} msgs`)
+    log.debug(S, `Redis history: ${history.length} msgs`)
   }
 
   // 5. AgentContext for tools
@@ -122,14 +125,14 @@ export async function processMessage(msg: ParsedMessage): Promise<void> {
 
   // 6. Load tools + capabilities
   const { tools, capabilityIds } = await loadToolsForAgent(agent.id, agentContext, pool)
-  console.log(`${TAG} tools: [${Object.keys(tools).join(", ")}]`)
+  log.info(S, `tools loaded: ${Object.keys(tools).length} — [${Object.keys(tools).join(", ")}]`)
 
   // 6b. Resolve OpenAI key
   const { openaiApiKey } = await getPlatformConfig()
   const resolvedKey = openaiApiKey ?? env.OPENAI_API_KEY ?? ""
 
   if (!resolvedKey) {
-    console.warn(`${TAG} OPENAI_API_KEY not configured — aborting`)
+    log.error(S, "OPENAI_API_KEY not configured — aborting")
     return
   }
 
@@ -156,11 +159,11 @@ export async function processMessage(msg: ParsedMessage): Promise<void> {
           pendingCtx = `\n\nPERGUNTAS DE QUALIFICACAO PENDENTES (${pending.length} restantes — faca UMA por vez):\n` +
             pending.map((q, i) => `${i + 1}. "${q.question}" → ao receber resposta: chame salvarInformacaoCliente(chave="${q.field_name}", valor=<resposta do contato>)`).join("\n") +
             `\n\nREGRA OBRIGATORIA: Apos cada resposta recebida, SEMPRE chame salvarInformacaoCliente com o field_name indicado acima ANTES de fazer a proxima pergunta. Nunca pule esta etapa.`
-          console.log(`${TAG} ${pending.length} pending questions injected`)
+          log.info(S, `${pending.length} pending intake questions injected`)
         }
       }
     } catch (e) {
-      console.warn(`${TAG} intake questions error (non-fatal):`, e)
+      log.warn(S, "intake questions error (non-fatal)")
     }
   }
 
@@ -185,7 +188,7 @@ export async function processMessage(msg: ParsedMessage): Promise<void> {
           agentSystemPrompt: agent.system_prompt ?? "",
         })
         if (flowMessages) {
-          console.log(`${TAG} flow executor handled message — skipping LLM`)
+          log.flow(S, "flow executor handled message — skipping LLM")
           // Save conversation context to Redis
           const ts = Date.now()
           const msgs = Array.isArray(flowMessages) ? flowMessages : []
@@ -195,15 +198,15 @@ export async function processMessage(msg: ParsedMessage): Promise<void> {
             ...msgs.map((text) => ({ role: "assistant" as const, content: text, ts })),
           ]
           await saveContext(redis, redisKey, updated).catch((e) =>
-            console.warn(`${TAG} Redis save failed (non-fatal):`, e)
+            log.warn(S, "Redis save failed (non-fatal)")
           )
           return
         }
       } catch (e) {
-        console.warn(`${TAG} flow executor error (non-fatal, falling back to LLM):`, e)
+        log.warn(S, "flow executor error (falling back to LLM)")
       }
     } else {
-      console.log(`${TAG} Redis unavailable — using legacy flowToScript injection`)
+      log.warn(S, "Redis unavailable — using legacy flowToScript injection")
     }
 
     // Legacy / fallback: inject flow as natural-language script into system prompt
@@ -218,12 +221,12 @@ export async function processMessage(msg: ParsedMessage): Promise<void> {
           const raw = flowRow.flow_data
           if (!raw.nodes && !raw.edges) {
             flowScript = flowToScript(raw as FlowData)
-            console.log(`${TAG} legacy flow injected (${flowScript.length} chars)`)
+            log.info(S, `legacy flow injected (${flowScript.length} chars)`)
           }
         }
       }
     } catch (e) {
-      console.warn(`${TAG} legacy flow error (non-fatal):`, e)
+      log.warn(S, "legacy flow error (non-fatal)")
     }
   }
 
@@ -253,7 +256,7 @@ export async function processMessage(msg: ParsedMessage): Promise<void> {
   // 9. Agentic loop
   const openai = createOpenAI({ apiKey: resolvedKey })
 
-  console.log(`${TAG} calling LLM (${agent.model ?? "gpt-4o-mini"})...`)
+  log.info(S, `calling LLM (${agent.model ?? "gpt-4o-mini"}) with ${messages.length} messages...`)
   const result = await generateText({
     model: openai.chat(agent.model ?? "gpt-4o-mini"),
     temperature: agent.temperature ?? 0.7,
@@ -264,21 +267,22 @@ export async function processMessage(msg: ParsedMessage): Promise<void> {
     maxSteps: 5,
   })
 
-  console.log(`${TAG} LLM responded — finishReason: ${result.finishReason}, steps: ${result.steps.length}`)
+  log.info(S, `LLM responded — finish: ${result.finishReason} | steps: ${result.steps.length}`)
 
   // 10. Send response
   const reply = result.text?.trim()
   if (!reply) {
-    console.warn(`${TAG} no text in response (finishReason: ${result.finishReason})`)
+    log.warn(S, `no text in response (finishReason: ${result.finishReason})`)
     return
   }
 
+  // Log outgoing message
+  log.msgOut(msg.remoteJid, reply)
+
   const sent = await sendWithFragmentation(msg.instanceName, msg.remoteJid, reply, instanceToken)
 
-  if (sent) {
-    console.log(`${TAG} message sent`)
-  } else {
-    console.error(`${TAG} message send failed`)
+  if (!sent) {
+    log.error(S, "message send failed via Evolution")
   }
 
   // 11. Persist context in Redis
@@ -290,7 +294,7 @@ export async function processMessage(msg: ParsedMessage): Promise<void> {
       { role: "assistant" as const, content: reply, ts },
     ]
     await saveContext(redis, redisKey, updated).catch((e) =>
-      console.warn(`${TAG} Redis save failed (non-fatal):`, e)
+      log.warn(S, "Redis save failed (non-fatal)")
     )
   }
 }
@@ -333,7 +337,7 @@ async function upsertContact(
     [instanceId, remoteJid, phone, pushName || null, status]
   )
 
-  console.log(`[contacts] new contact: ${phone} → ${status}`)
+  log.info("contacts", `new contact: ${phone} → ${status}`)
   return rows[0] ?? { id: "", status }
 }
 
