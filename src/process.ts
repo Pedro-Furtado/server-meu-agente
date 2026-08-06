@@ -65,12 +65,28 @@ export async function processMessage(msg: ParsedMessage): Promise<void> {
   const contact = await upsertContact(agent.instance_id!, msg.remoteJid, phone, msg.pushName, agent.auto_reply_all)
 
   if (contact.status === "ignored") {
-    log.debug(S, `contact ${phone} ignored`)
+    log.debug(S, `contact ${phone} ignored — dropping message`)
     return
   }
 
   if (contact.status === "pending") {
     log.debug(S, `contact ${phone} pending approval`)
+    // Save message to Redis so it's available when contact is activated
+    const redis = getRedis()
+    if (redis && (msg.text || msg.audioBase64)) {
+      let text = msg.text
+      if (msg.audioBase64) {
+        const { openaiApiKey: audioKey } = await getPlatformConfig()
+        const key = audioKey ?? env.OPENAI_API_KEY ?? ""
+        if (key) text = await transcribeAudio(msg.audioBase64, key) ?? text
+      }
+      if (text) {
+        const redisKey = contextKey(msg.instanceName, msg.remoteJid)
+        const existing = await loadContext(redis, redisKey)
+        const updated = [...existing, { role: "user" as const, content: text, ts: Date.now() }]
+        await saveContext(redis, redisKey, updated).catch(() => {})
+      }
+    }
     return
   }
 
@@ -350,10 +366,23 @@ async function saveContactAndMessage(
     )
     instanceId = inst?.id ?? null
   }
-  if (!instanceId) return
+  if (!instanceId) {
+    log.warn("contacts", `instance "${msg.instanceName}" not found in DB — cannot save contact`)
+    return
+  }
 
   // No agent = always pending
   await upsertContact(instanceId, msg.remoteJid, phone, msg.pushName, false)
+  log.info("contacts", `contact ${phone} saved as pending (no agent)`)
+
+  // Save message to Redis so it's available when contact is activated
+  const redis = getRedis()
+  if (redis && msg.text) {
+    const redisKey = contextKey(msg.instanceName, msg.remoteJid)
+    const existing = await loadContext(redis, redisKey)
+    const updated = [...existing, { role: "user" as const, content: msg.text, ts: Date.now() }]
+    await saveContext(redis, redisKey, updated).catch(() => {})
+  }
 }
 
 // -- Activate contact & process pending messages -----------------------------
